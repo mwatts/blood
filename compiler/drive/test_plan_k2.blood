@@ -274,7 +274,7 @@ priv fn k2_paths(mut selected: K2Targets, rows: Vec<K2TestRoot>, kind: K2RowMatc
 priv fn k2_pkg_target(mut selected: K2Targets, roots: Vec<K2TestRoot>, retired: Vec<K2TestRoot>, pkg: str, request: TestRequest) -> bool {
     if blood.drive_core.pkg_name_fault(pkg) is .Some { return false }
     let suites = request.cases is .Default && !request.all_reaching && (for r in roots {
-        if r.pkg == pkg && test_file_path(r.path) { break true }
+        if r.pkg == pkg && k2_root_is_test_file(r) { break true }
     } else { false })
     let current = k2_paths(mut selected, roots, .Pkg, pkg, suites, .Live, request)
     let old = if suites {

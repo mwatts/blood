@@ -694,6 +694,12 @@ test "drive target: check and test select workspace members by Package.name (#74
         assert k2_pkg_target(mut np_sel, [], retired.retired, "pkg_alpha", req_pkg) && np_sel.needs_prior
         let np_suite = K2Targets {}
         assert k2_pkg_target(mut np_suite, rows, [], "pkg_alpha", req_pkg) && !np_suite.needs_prior
+        let batch_rows: Vec<K2TestRoot> = [
+            rows[0].clone(),
+            K2TestRoot { id: blood_core.DefId { hi: 17, lo: 5 }, name: "ns_alpha.bt", path: "dir_alpha/src/suite.blood", kind: .Plain, pkg: "pkg_alpha", test_file: true },
+        ]
+        let batch_sel = K2Targets {}
+        assert k2_pkg_target(mut batch_sel, batch_rows, [], "pkg_alpha", req_pkg) && batch_sel.suite && batch_sel.files.len() == 0 && !batch_sel.needs_prior
         // Verbatim quoted `test "r#pkg_alpha"` wins over normalized package `pkg_alpha`.
         let quoted_id = blood_core.DefId { hi: 17, lo: 4 }
         let quoted_rows = rows.clone()
