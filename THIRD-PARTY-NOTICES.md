@@ -166,6 +166,25 @@ follow `jsdiff` 8.0.4.
 - Licensed under the BSD 3-Clause License (text below)
 - Source: <https://github.com/kpdecker/jsdiff>
 
+## Lua 5.1 / 5.2.2 / 5.3.4 / 5.4.9 Official Test Suites — MIT License
+
+The Lua conformance suites in `pkg/lua/` embed official PUC-Rio release test files:
+
+- `pkg/lua/conformance_v51_tests.blood` (Lua 5.1): `constructs.lua`, `math.lua`, `pm.lua`,
+  `sort.lua`, `strings.lua`, `vararg.lua`.
+- `pkg/lua/conformance_v52_tests.blood` (Lua 5.2.2): `bitwise.lua`, `constructs.lua`, `goto.lua`,
+  `math.lua`, `nextvar.lua`, `pm.lua`, `sort.lua`, `strings.lua`, `vararg.lua`.
+- `pkg/lua/conformance_v53_tests.blood` (Lua 5.3.4): `bitwise.lua`, `constructs.lua`, `goto.lua`,
+  `math.lua`, `pm.lua`, `sort.lua`, `strings.lua`, `tpack.lua`, `utf8.lua`, `vararg.lua`.
+- `pkg/lua/conformance_tests.blood` (Lua 5.4.9): `bitwise.lua`, `bwcoercion.lua`, `calls.lua`,
+  `closure.lua`, `constructs.lua`, `events.lua`, `goto.lua`, `literals.lua`, `locals.lua`,
+  `math.lua`, `nextvar.lua`, `pm.lua`, `sort.lua`, `strings.lua`, `tpack.lua`, `utf8.lua`,
+  `vararg.lua`.
+
+- Copyright © 1994-2025 Lua.org, PUC-Rio
+- Licensed under the MIT License (text below)
+- Source: <https://www.lua.org/tests/>
+
 ## OpenCode — MIT License
 
 The text-matching fallback passes in `pkg/diff/edit_match.blood` follow OpenCode's `edit.ts`

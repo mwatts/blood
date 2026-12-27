@@ -1,6 +1,8 @@
-/// `lua`: pure-Blood, sandboxed Lua 5.1 interpreter with configurable execution, call-depth,
-/// table-count, and memory limits, standard library (`string` with patterns and `format`, `table`,
-/// `math`, `bit`), and a `Host` embedding service with `caps: []`, zero FFI, and zero `unsafe`.
+/// `lua`: pure-Blood, sandboxed Lua interpreter (Lua 5.1 by default, with Lua 5.2, 5.3, and 5.4
+/// selected at compile and VM creation time via `lua.Version`) with configurable execution,
+/// call-depth, table-count, and memory limits, standard libraries (`string`, `table`, `math`,
+/// `bit`/`bit32`, `utf8`), and a `Host` embedding service with `caps: []`, zero FFI, and zero
+/// `unsafe`.
 Package {
     name: "lua"
     src: "."

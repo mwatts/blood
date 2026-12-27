@@ -1,7 +1,45 @@
-/// Public embedding types (`Value`, `Entry`, `Limits`, `Error`, `Host`, `Chunk`, `Vm`)
+/// Public embedding types (`Version`, `Value`, `Entry`, `Limits`, `Error`, `Host`, `Chunk`, `Vm`)
 /// and internal VM representation, opcodes, keyed-hash string interning, and table helpers for
 /// `pkg/lua`.
 namespace lua
+
+/// Lua language version selected at compile and VM creation time.
+///
+/// Defaults to `Version.V51`; callers opt into `Version.V52`, `Version.V53`, or `Version.V54`
+/// when constructing a `Vm` or compiling/evaluating code.
+@derive(Copy, Eq, Show)
+pub enum Version {
+    V51
+    V52
+    V53
+    V54
+}
+
+priv fn version_rank(v: Version) -> u8 {
+    match v {
+        .V51 => 1,
+        .V52 => 2,
+        .V53 => 3,
+        .V54 => 4,
+    }
+}
+
+priv fn version_at_least(v: Version, min: Version) -> bool {
+    version_rank(v) >= version_rank(min)
+}
+
+priv fn version_has_int(v: Version) -> bool {
+    version_at_least(v, .V53)
+}
+
+priv fn version_str(v: Version) -> str {
+    match v {
+        .V51 => "Lua 5.1",
+        .V52 => "Lua 5.2",
+        .V53 => "Lua 5.3",
+        .V54 => "Lua 5.4",
+    }
+}
 
 /// Category of failure returned by `compile`, `eval`, and `Vm` operations.
 @derive(Copy, Eq, Show)
@@ -12,7 +50,7 @@ pub enum ErrorKind {
     Host
 }
 
-/// Error returned when compiling or running Lua 5.1 code fails.
+/// Error returned when compiling or running Lua code fails.
 ///
 /// `kind` and `message` are public so `Host` implementations may intentionally return
 /// `ErrorKind.Limit` (which cannot be caught by Lua `pcall` or `xpcall`) when enforcing their
@@ -68,10 +106,14 @@ impl std.Eq for Entry {
     }
 }
 
-/// Owned Lua 5.1 value exchanged across the Blood embedding boundary.
+/// Owned Lua value exchanged across the Blood embedding boundary.
+///
+/// Lua 5.1 and 5.2 use `Value.Num(f64)` for all numbers. Lua 5.3 and 5.4 distinguish 64-bit
+/// signed integers (`Value.Int(i64)`) from binary64 floats (`Value.Num(f64)`).
 pub enum Value {
     Nil
     Bool(bool)
+    Int(i64)
     Num(f64)
     Str(Vec<u8>)
     Table(Vec<Entry>)
@@ -83,6 +125,7 @@ impl std.Eq for Value {
         match a {
             .Nil => b is .Nil,
             .Bool(x) => if b is .Bool(y) { x == y } else { false },
+            .Int(x) => if b is .Int(y) { x == y } else { false },
             .Num(x) => if b is .Num(y) { x == y } else { false },
             .Str(x) => if b is .Str(y) { std.bytes.eq(x, y) } else { false },
             .Table(xs) => {
@@ -110,9 +153,15 @@ pub fn Value.from_str(s: str) -> Value {
     .Str(std.bytes.of_str(s))
 }
 
-/// Construct a `Value.Num` from a signed 64-bit integer.
+/// Construct a `Value.Int` from a signed 64-bit integer (converted to float automatically when
+/// passed into a Lua 5.1 or 5.2 `Vm`).
 pub fn Value.from_i64(n: i64) -> Value {
-    .Num(n.to_f64())
+    .Int(n)
+}
+
+/// Construct a `Value.Num` from a 64-bit floating-point number.
+pub fn Value.from_f64(x: f64) -> Value {
+    .Num(x)
 }
 
 /// Return true if `v` is `Value.Nil`.
@@ -124,32 +173,27 @@ pub fn Value.is_nil(v: Value) -> bool {
 pub fn Value.as_bool(v: Value) -> Option<bool> {
     match v {
         .Bool(b) => .Some(b),
-        _ => .None,
+        .Nil | .Int(_) | .Num(_) | .Str(_) | .Table(_) | .Function => .None,
     }
 }
 
-/// Extract a numeric payload, returning `.None` for other variants.
+/// Extract a numeric payload as `f64` (converting `Value.Int` via `to_f64`), returning `.None` for
+/// non-numeric values.
 pub fn Value.as_num(v: Value) -> Option<f64> {
     match v {
+        .Int(n) => .Some(n.to_f64()),
         .Num(x) => .Some(x),
-        _ => .None,
+        .Nil | .Bool(_) | .Str(_) | .Table(_) | .Function => .None,
     }
 }
 
-/// Extract an exact integer payload in the `i64` range, returning `.None` for fractional or
-/// non-finite numbers and non-numeric values.
+/// Extract an exact integer payload in the `i64` range from `Value.Int` or an integral
+/// `Value.Num`, returning `.None` for fractional or non-finite floats and non-numeric values.
 pub fn Value.as_i64(v: Value) -> Option<i64> {
     match v {
-        .Num(x) => {
-            if std.f64.is_finite(x) && std.f64.trunc(x) == x
-                && x >= -9223372036854775808.0 && x < 9223372036854775808.0
-            {
-                .Some(x.to_i64())
-            } else {
-                .None
-            }
-        },
-        _ => .None,
+        .Int(n) => .Some(n),
+        .Num(x) => float_to_exact_i64(x),
+        .Nil | .Bool(_) | .Str(_) | .Table(_) | .Function => .None,
     }
 }
 
@@ -157,7 +201,7 @@ pub fn Value.as_i64(v: Value) -> Option<i64> {
 pub fn Value.as_bytes_view(v: Value) -> Option<[u8]> {
     match v {
         .Str(bs) => .Some(bs.view_of()),
-        _ => .None,
+        .Nil | .Bool(_) | .Int(_) | .Num(_) | .Table(_) | .Function => .None,
     }
 }
 
@@ -166,7 +210,7 @@ pub fn Value.as_bytes_view(v: Value) -> Option<[u8]> {
 pub fn Value.to_str(v: Value) -> Option<str> {
     match v {
         .Str(bs) => (try std.text.from_utf8_slice(bs)).ok(),
-        _ => .None,
+        .Nil | .Bool(_) | .Int(_) | .Num(_) | .Table(_) | .Function => .None,
     }
 }
 
@@ -175,7 +219,7 @@ pub fn Value.type_name(v: Value) -> str {
     match v {
         .Nil => "nil",
         .Bool(_) => "boolean",
-        .Num(_) => "number",
+        .Int(_) | .Num(_) => "number",
         .Str(_) => "string",
         .Table(_) => "table",
         .Function => "function",
@@ -195,7 +239,7 @@ pub fn Value.get_view(v: Value, key: str) -> Option<view Value> {
             }
             .None
         },
-        _ => .None,
+        .Nil | .Bool(_) | .Int(_) | .Num(_) | .Str(_) | .Function => .None,
     }
 }
 
@@ -216,13 +260,16 @@ pub layer Host.Null: Host {
     fn print(_line: str) {}
 }
 
-/// Immutable compiled Lua 5.1 chunk suitable for repeated execution across `Vm` instances.
+/// Immutable compiled Lua chunk tagged with its target `Version`, suitable for repeated
+/// execution across `Vm` instances of the same version.
 pub struct Chunk {
+    priv version: Version
     priv protos: Vec<Proto>
     priv hash: u64
 }
 
-/// Sandboxed Lua 5.1 virtual machine with isolated globals, captured `print` output, and limits.
+/// Sandboxed Lua virtual machine (Lua 5.1 by default; opt into 5.2, 5.3, or 5.4 via `Version`)
+/// with isolated globals, captured `print` output, warnings, and resource limits.
 pub struct Vm {
     priv state: VmState
     priv user_limits: Limits
@@ -235,9 +282,9 @@ pub struct Vm {
 // ============================================================================
 
 priv const MAX_CONVERT_DEPTH: u64 = 512
-/// Accounted bytes per `Table` slot in `VmState.tables` (covers 104-byte `Table` plus 2x `Vec`
+/// Accounted bytes per `Table` slot in `VmState.tables` (covers 112-byte `Table` plus 2x `Vec`
 /// growth slack, matching `ARRAY_SLOT_BYTES`).
-priv const TABLE_BYTES: u64 = 208
+priv const TABLE_BYTES: u64 = 224
 /// Accounted bytes per slot in `Table.entries` (covers 32-byte `TableEntry` plus 16-byte headroom).
 priv const TABLE_ENTRY_BYTES: u64 = 48
 priv const BUCKET_BYTES: u64 = 4
@@ -245,8 +292,8 @@ priv const BUCKET_BYTES: u64 = 4
 priv const ARRAY_SLOT_BYTES: u64 = 32
 /// Accounted bytes per `Proto` / `LoadedProto` header (80 bytes on 64-bit).
 priv const PROTO_BYTES: u64 = 80
-/// Accounted bytes per bytecode `Op` (12 bytes).
-priv const OP_BYTES: u64 = 12
+/// Accounted bytes per bytecode `Op` (16 bytes).
+priv const OP_BYTES: u64 = 16
 /// Accounted bytes per `Val` slot in `LoadedProto.consts` (16 bytes).
 priv const VAL_BYTES: u64 = 16
 /// Accounted bytes per `ConstVal` slot in `Proto.consts` (24 bytes on 64-bit, 32 bytes on 32-bit
@@ -254,8 +301,8 @@ priv const VAL_BYTES: u64 = 16
 priv const CONST_VAL_BYTES: u64 = 32
 /// Accounted bytes per `UpvalDesc` slot (4 bytes).
 priv const UPVAL_DESC_BYTES: u64 = 4
-/// Accounted bytes per lexed `Token` header, excluding `Token.bytes` payload (48 bytes on 64-bit).
-priv const TOKEN_BYTES: u64 = 48
+/// Accounted bytes per lexed `Token` header, excluding `Token.bytes` payload (56 bytes on 64-bit).
+priv const TOKEN_BYTES: u64 = 56
 /// Minimum accounted slots for a non-empty `Table.array` (covers `Vec<Val>`'s 4-slot first growth
 /// and trailing guard/header overhead).
 priv const MIN_ARRAY_SLOTS: u64 = 4
@@ -263,7 +310,7 @@ priv const MAX_BUCKETS: u64 = 1 << 31
 /// Strictly below `MAX_BUCKETS / 2` so every hash table keeps load factor <= 0.25 at the limit
 /// and never fills or overflows a `u32` index.
 priv const MAX_ARENA_LEN: u64 = 1 << 29
-priv const MAX_LEN_PROBE: u64 = 1 << 52
+priv const MAX_LEN_PROBE: u64 = 1 << 62
 priv const EMPTY_SLOT: u32 = 0xffff_ffffu32
 priv const GC_SHRINK_CAP: u64 = 4096
 priv const STEP_BYTES_STRIDE: u64 = 64
@@ -315,6 +362,7 @@ priv enum ArithOp {
     Sub
     Mul
     Div
+    Idiv
     Mod
     Pow
 }
@@ -325,8 +373,28 @@ priv fn arith_metamethod(op: ArithOp) -> str {
         .Sub => "__sub",
         .Mul => "__mul",
         .Div => "__div",
+        .Idiv => "__idiv",
         .Mod => "__mod",
         .Pow => "__pow",
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BitOp {
+    Band
+    Bor
+    Bxor
+    Shl
+    Shr
+}
+
+priv fn bit_metamethod(op: BitOp) -> str {
+    match op {
+        .Band => "__band",
+        .Bor => "__bor",
+        .Bxor => "__bxor",
+        .Shl => "__shl",
+        .Shr => "__shr",
     }
 }
 
@@ -344,6 +412,7 @@ priv enum BaseFn {
     RawGet
     RawSet
     RawEqual
+    RawLen
     GetMetatable
     SetMetatable
     Assert
@@ -351,6 +420,9 @@ priv enum BaseFn {
     Pcall
     Xpcall
     Print
+    Warn
+    Load
+    LoadString
     CollectGarbage
     HostCall
 }
@@ -363,6 +435,9 @@ priv enum TableFn {
     Sort
     Maxn
     Getn
+    Pack
+    Unpack
+    Move
 }
 
 @derive(Copy, Eq)
@@ -381,6 +456,21 @@ priv enum StringFn {
     Gmatch
     GmatchIter
     Gsub
+    Pack
+    Unpack
+    PackSize
+}
+
+@derive(Copy, Eq)
+priv enum StringMetaFn {
+    Add
+    Sub
+    Mul
+    Div
+    Idiv
+    Mod
+    Pow
+    Unm
 }
 
 @derive(Copy, Eq)
@@ -396,6 +486,9 @@ priv enum MathFn {
     Sin
     Cos
     Tan
+    Sinh
+    Cosh
+    Tanh
     Asin
     Acos
     Atan
@@ -410,6 +503,9 @@ priv enum MathFn {
     Rad
     Random
     RandomSeed
+    Type
+    ToInteger
+    Ult
 }
 
 @derive(Copy, Eq)
@@ -429,12 +525,41 @@ priv enum BitFn {
 }
 
 @derive(Copy, Eq)
+priv enum Bit32Fn {
+    Arshift
+    Band
+    Bnot
+    Bor
+    Btest
+    Bxor
+    Extract
+    Replace
+    Lrotate
+    Lshift
+    Rrotate
+    Rshift
+}
+
+@derive(Copy, Eq)
+priv enum Utf8Fn {
+    Char
+    Codes
+    CodesIter
+    Codepoint
+    Len
+    Offset
+}
+
+@derive(Copy, Eq)
 priv enum Native {
     Base(BaseFn)
     Table(TableFn)
     String(StringFn)
+    StringMeta(StringMetaFn)
     Math(MathFn)
     Bit(BitFn)
+    Bit32(Bit32Fn)
+    Utf8(Utf8Fn)
 }
 
 @derive(Copy, Eq)
@@ -444,6 +569,8 @@ priv enum BuiltinModule {
     String
     Math
     Bit
+    Bit32
+    Utf8
     Internal
 }
 
@@ -463,6 +590,7 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .RawGet => (.Base, "rawget"),
             .RawSet => (.Base, "rawset"),
             .RawEqual => (.Base, "rawequal"),
+            .RawLen => (.Base, "rawlen"),
             .GetMetatable => (.Base, "getmetatable"),
             .SetMetatable => (.Base, "setmetatable"),
             .Assert => (.Base, "assert"),
@@ -470,6 +598,9 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Pcall => (.Base, "pcall"),
             .Xpcall => (.Base, "xpcall"),
             .Print => (.Base, "print"),
+            .Warn => (.Base, "warn"),
+            .Load => (.Internal, "load"),
+            .LoadString => (.Internal, "loadstring"),
             .CollectGarbage => (.Base, "collectgarbage"),
             .HostCall => (.Internal, "host"),
         },
@@ -480,6 +611,9 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Sort => "sort",
             .Maxn => "maxn",
             .Getn => "getn",
+            .Pack => "pack",
+            .Unpack => "unpack",
+            .Move => "move",
         }),
         .String(f) => match f {
             .Byte => (.String, "byte"),
@@ -496,7 +630,20 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Gmatch => (.String, "gmatch"),
             .GmatchIter => (.Internal, "string.gmatch_iter"),
             .Gsub => (.String, "gsub"),
+            .Pack => (.String, "pack"),
+            .Unpack => (.String, "unpack"),
+            .PackSize => (.String, "packsize"),
         },
+        .StringMeta(f) => (.Internal, match f {
+            .Add => "string.__add",
+            .Sub => "string.__sub",
+            .Mul => "string.__mul",
+            .Div => "string.__div",
+            .Idiv => "string.__idiv",
+            .Mod => "string.__mod",
+            .Pow => "string.__pow",
+            .Unm => "string.__unm",
+        }),
         .Math(f) => (.Math, match f {
             .Abs => "abs",
             .Ceil => "ceil",
@@ -509,6 +656,9 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Sin => "sin",
             .Cos => "cos",
             .Tan => "tan",
+            .Sinh => "sinh",
+            .Cosh => "cosh",
+            .Tanh => "tanh",
             .Asin => "asin",
             .Acos => "acos",
             .Atan => "atan",
@@ -523,6 +673,9 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Rad => "rad",
             .Random => "random",
             .RandomSeed => "randomseed",
+            .Type => "type",
+            .ToInteger => "tointeger",
+            .Ult => "ult",
         }),
         .Bit(f) => (.Bit, match f {
             .ToBit => "tobit",
@@ -538,6 +691,28 @@ priv fn native_info(n: Native) -> (BuiltinModule, str) {
             .Ror => "ror",
             .Bswap => "bswap",
         }),
+        .Bit32(f) => (.Bit32, match f {
+            .Arshift => "arshift",
+            .Band => "band",
+            .Bnot => "bnot",
+            .Bor => "bor",
+            .Btest => "btest",
+            .Bxor => "bxor",
+            .Extract => "extract",
+            .Replace => "replace",
+            .Lrotate => "lrotate",
+            .Lshift => "lshift",
+            .Rrotate => "rrotate",
+            .Rshift => "rshift",
+        }),
+        .Utf8(f) => match f {
+            .Char => (.Utf8, "char"),
+            .Codes => (.Utf8, "codes"),
+            .CodesIter => (.Internal, "utf8.codes_iter"),
+            .Codepoint => (.Utf8, "codepoint"),
+            .Len => (.Utf8, "len"),
+            .Offset => (.Utf8, "offset"),
+        },
     }
 }
 
@@ -549,36 +724,105 @@ priv fn native_name(n: Native) -> str {
         .String => "string.${leaf}",
         .Math => "math.${leaf}",
         .Bit => "bit.${leaf}",
+        .Bit32 => "bit32.${leaf}",
+        .Utf8 => "utf8.${leaf}",
     }
 }
 
-/// All globally registered Lua builtins (names come solely from `native_info`).
-priv fn registered_builtins() -> Vec<Native> {
-    [
+/// Globally registered Lua builtins for `version` (names come solely from `native_info`).
+priv fn registered_builtins(version: Version) -> Vec<Native> {
+    let out: Vec<Native> = [
         .Base(.Type), .Base(.ToString), .Base(.ToNumber), .Base(.Next), .Base(.Pairs),
-        .Base(.Ipairs), .Base(.Select), .Base(.Unpack), .Base(.RawGet), .Base(.RawSet),
-        .Base(.RawEqual), .Base(.GetMetatable), .Base(.SetMetatable), .Base(.Assert),
-        .Base(.Error), .Base(.Pcall), .Base(.Xpcall), .Base(.Print), .Base(.CollectGarbage),
-        .Table(.Insert), .Table(.Remove), .Table(.Concat), .Table(.Sort), .Table(.Maxn),
-        .Table(.Getn),
+        .Base(.Ipairs), .Base(.Select), .Base(.RawGet), .Base(.RawSet), .Base(.RawEqual),
+        .Base(.GetMetatable), .Base(.SetMetatable), .Base(.Assert), .Base(.Error),
+        .Base(.Pcall), .Base(.Xpcall), .Base(.Print), .Base(.CollectGarbage),
+        .Table(.Insert), .Table(.Remove), .Table(.Concat), .Table(.Sort),
         .String(.Byte), .String(.Char), .String(.Len), .String(.Sub), .String(.Rep),
         .String(.Reverse), .String(.Lower), .String(.Upper), .String(.Format), .String(.Find),
         .String(.Match), .String(.Gmatch), .String(.Gsub),
-        .Math(.Abs), .Math(.Ceil), .Math(.Floor), .Math(.Sqrt), .Math(.Pow), .Math(.Exp),
-        .Math(.Log), .Math(.Log10), .Math(.Sin), .Math(.Cos), .Math(.Tan), .Math(.Asin),
-        .Math(.Acos), .Math(.Atan), .Math(.Atan2), .Math(.Min), .Math(.Max), .Math(.Fmod),
-        .Math(.Modf), .Math(.Frexp), .Math(.Ldexp), .Math(.Deg), .Math(.Rad), .Math(.Random),
-        .Math(.RandomSeed),
-        .Bit(.ToBit), .Bit(.ToHex), .Bit(.Bnot), .Bit(.Band), .Bit(.Bor), .Bit(.Bxor),
-        .Bit(.Lshift), .Bit(.Rshift), .Bit(.Arshift), .Bit(.Rol), .Bit(.Ror), .Bit(.Bswap),
+        .Math(.Abs), .Math(.Ceil), .Math(.Floor), .Math(.Sqrt), .Math(.Exp), .Math(.Log),
+        .Math(.Sin), .Math(.Cos), .Math(.Tan), .Math(.Asin), .Math(.Acos), .Math(.Atan),
+        .Math(.Min), .Math(.Max), .Math(.Fmod), .Math(.Modf), .Math(.Deg), .Math(.Rad),
+        .Math(.Random), .Math(.RandomSeed),
     ]
+    if version == .V51 {
+        out.push(.Base(.Unpack))
+        out.push(.Table(.Maxn))
+        out.push(.Table(.Getn))
+        out.push(.Math(.Log10))
+        out.push(.Bit(.ToBit))
+        out.push(.Bit(.ToHex))
+        out.push(.Bit(.Bnot))
+        out.push(.Bit(.Band))
+        out.push(.Bit(.Bor))
+        out.push(.Bit(.Bxor))
+        out.push(.Bit(.Lshift))
+        out.push(.Bit(.Rshift))
+        out.push(.Bit(.Arshift))
+        out.push(.Bit(.Rol))
+        out.push(.Bit(.Ror))
+        out.push(.Bit(.Bswap))
+    }
+    if !version_at_least(version, .V53) {
+        out.push(.Math(.Pow))
+        out.push(.Math(.Sinh))
+        out.push(.Math(.Cosh))
+        out.push(.Math(.Tanh))
+        out.push(.Math(.Atan2))
+        out.push(.Math(.Frexp))
+        out.push(.Math(.Ldexp))
+    }
+    if version == .V52 {
+        out.push(.Bit32(.Arshift))
+        out.push(.Bit32(.Band))
+        out.push(.Bit32(.Bnot))
+        out.push(.Bit32(.Bor))
+        out.push(.Bit32(.Btest))
+        out.push(.Bit32(.Bxor))
+        out.push(.Bit32(.Extract))
+        out.push(.Bit32(.Replace))
+        out.push(.Bit32(.Lrotate))
+        out.push(.Bit32(.Lshift))
+        out.push(.Bit32(.Rrotate))
+        out.push(.Bit32(.Rshift))
+    }
+    if version_at_least(version, .V52) {
+        out.push(.Base(.RawLen))
+        out.push(.Table(.Pack))
+        out.push(.Table(.Unpack))
+    }
+    if version_at_least(version, .V53) {
+        out.push(.Table(.Move))
+        out.push(.String(.Pack))
+        out.push(.String(.Unpack))
+        out.push(.String(.PackSize))
+        out.push(.Math(.Type))
+        out.push(.Math(.ToInteger))
+        out.push(.Math(.Ult))
+        out.push(.Utf8(.Char))
+        out.push(.Utf8(.Codes))
+        out.push(.Utf8(.Codepoint))
+        out.push(.Utf8(.Len))
+        out.push(.Utf8(.Offset))
+    }
+    if version_at_least(version, .V54) {
+        out.push(.Base(.Warn))
+    }
+    out
+}
+
+@derive(Copy)
+priv enum LuaNum {
+    Int(i64)
+    Float(f64)
 }
 
 @derive(Copy)
 priv enum Val {
     Nil
     Bool(bool)
-    Num(f64)
+    Int(i64)
+    Float(f64)
     Str(u32)
     Table(u32)
     Closure(u32)
@@ -588,7 +832,8 @@ priv enum Val {
 @derive(Copy, Eq)
 priv enum Key {
     Bool(bool)
-    Num(u64)
+    Int(i64)
+    Float(u64)
     Str(u32)
     Table(u32)
     Closure(u32)
@@ -651,14 +896,17 @@ priv fn module_tag(m: BuiltinModule) -> u64 {
         .String => 3,
         .Math => 4,
         .Bit => 5,
-        .Internal => 6,
+        .Bit32 => 6,
+        .Utf8 => 7,
+        .Internal => 8,
     }
 }
 
 priv fn hash_key(sip: std.crypto.SipKey, k: Key) -> u64 {
     match k {
         .Bool(x) => hash_tagged_u64(sip, 1, if x { 1 } else { 0 }),
-        .Num(x) => hash_tagged_u64(sip, 2, x),
+        .Int(x) => hash_tagged_u64(sip, 2, x.to_u64()),
+        .Float(x) => hash_tagged_u64(sip, 7, x),
         .Str(x) => hash_tagged_u64(sip, 3, x.to_u64()),
         .Table(x) => hash_tagged_u64(sip, 4, x.to_u64()),
         .Closure(x) => hash_tagged_u64(sip, 5, x.to_u64()),
@@ -682,16 +930,16 @@ priv struct Table {
     /// Deleted slots stay `Val.Nil` so in-flight `next` remains valid; `Vm.collect()` trims
     /// trailing nils and demotes sparse arrays (`array_live * 2 < len`) to `entries` when doing so
     /// strictly lowers accounted bytes.
-    priv array: Vec<Val>
+    pub array: Vec<Val>
     /// Number of non-nil values currently stored in `array`.
-    priv array_live: u64
+    pub array_live: u64
     pub entries: Vec<TableEntry>
     pub buckets: Vec<u32>
     pub metatable: Option<u32>
     /// Number of non-nil entries currently stored in `entries` (excludes `array`).
     pub live_count: u64
-    /// Cached Lua 5.1 border hint (`0` means unset); always verified before returning.
-    priv len_hint: u64
+    /// Cached Lua border hint; always verified before returning.
+    pub len_hint: Option<u64>
 }
 
 @derive(Copy)
@@ -704,6 +952,7 @@ priv enum Upval {
 priv enum UpvalDesc {
     Local(u16)
     Upval(u16)
+    Env
 }
 
 @derive(Copy, Eq)
@@ -718,7 +967,8 @@ priv struct Closure {
 }
 
 priv enum ConstVal {
-    Num(f64)
+    Int(i64)
+    Float(f64)
     Str(Vec<u8>)
 }
 
@@ -735,6 +985,8 @@ priv enum Op {
     SetUpval(u16)
     GetGlobal(u32)
     SetGlobal(u32)
+    GetTabUp { upval: u16, key: u32 }
+    SetTabUp { upval: u16, key: u32 }
     GetTable
     SetTableSlots { tbl: u16, key: u16 }
     GetField(u32)
@@ -744,8 +996,10 @@ priv enum Op {
     SetInitInt(u32)
     SetInitOpen(u32)
     Arith(ArithOp)
+    Bit(BitOp)
     Concat
     Unm
+    Bnot
     Not
     Len
     Eq
@@ -765,7 +1019,8 @@ priv enum Op {
     ReturnOpen(u16)
     Vararg(u16)
     Closure(u32)
-    CloseUpvals(u16)
+    MarkTbc { slot: u16, name: Option<u32> }
+    CloseScope(Option<u16>)
     ForPrep { base: u16, off: i32 }
     ForLoop { base: u16, off: i32 }
     TForCall { base: u16, nvars: u16 }
@@ -776,6 +1031,7 @@ priv struct Proto {
     pub num_params: u16
     pub num_locals: u16
     pub is_vararg: bool
+    pub needs_arg_table: bool
     pub code: Vec<Op>
     pub consts: Vec<ConstVal>
     pub upvals: Vec<UpvalDesc>
@@ -785,6 +1041,7 @@ priv struct LoadedProto {
     pub num_params: u16
     pub num_locals: u16
     pub is_vararg: bool
+    pub needs_arg_table: bool
     pub code: Vec<Op>
     pub consts: Vec<Val>
     pub upvals: Vec<UpvalDesc>
@@ -1125,18 +1382,185 @@ priv fn value_type_name(v: Val) -> str {
     match v {
         .Nil => "nil",
         .Bool(_) => "boolean",
-        .Num(_) => "number",
+        .Int(_) | .Float(_) => "number",
         .Str(_) => "string",
         .Table(_) => "table",
         .Closure(_) | .Native(_) => "function",
     }
 }
 
+/// Convert a finite integral `f64` in `[-2^63, 2^63)` into its exact `i64`.
+priv fn float_to_i64_in_range(x: f64) -> i64 {
+    if x == -9223372036854775808.0 { std.i64.MIN } else { x.to_i64() }
+}
+
+/// Convert `f64` to an exact `i64` when finite, integral, and inside `[-2^63, 2^63)`.
+priv fn float_to_exact_i64(x: f64) -> Option<i64> {
+    if std.f64.is_finite(x) && std.f64.trunc(x) == x
+        && x >= -9223372036854775808.0 && x < 9223372036854775808.0
+    {
+        .Some(float_to_i64_in_range(x))
+    } else {
+        .None
+    }
+}
+
+/// Exact mathematical equality between `i: i64` and `f: f64` (Lua 5.3/5.4 semantics).
+priv fn int_eq_float(i: i64, f: f64) -> bool {
+    match float_to_exact_i64(f) {
+        .Some(fi) => i == fi,
+        .None => false,
+    }
+}
+
+/// Exact mathematical `i < f` for `i: i64` and `f: f64` (false on NaN).
+priv fn int_lt_float(i: i64, f: f64) -> bool {
+    if std.f64.is_nan(f) { return false }
+    if f >= 9223372036854775808.0 { return true }
+    if f < -9223372036854775808.0 { return false }
+    let fl = std.f64.floor(f)
+    let fi = float_to_i64_in_range(fl)
+    if f == fl { i < fi } else { i <= fi }
+}
+
+/// Exact mathematical `f < i` for `f: f64` and `i: i64` (false on NaN).
+priv fn float_lt_int(f: f64, i: i64) -> bool {
+    if std.f64.is_nan(f) { return false }
+    if f >= 9223372036854775808.0 { return false }
+    if f < -9223372036854775808.0 { return true }
+    let fl = std.f64.floor(f)
+    float_to_i64_in_range(fl) < i
+}
+
+/// Exact mathematical `i <= f` for `i: i64` and `f: f64` (false on NaN).
+priv fn int_le_float(i: i64, f: f64) -> bool {
+    !std.f64.is_nan(f) && !float_lt_int(f, i)
+}
+
+/// Exact mathematical `f <= i` for `f: f64` and `i: i64` (false on NaN).
+priv fn float_le_int(f: f64, i: i64) -> bool {
+    !std.f64.is_nan(f) && !int_lt_float(i, f)
+}
+
+@overflow(wrap)
+priv fn int_add(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn int_sub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn int_mul(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn int_neg(a: i64) -> i64 { 0 - a }
+
+/// Lua 5.4 `xoshiro256**` PRNG state (exact PUC-Rio `lmathlib.c` seeding and float projection).
+@derive(Copy)
+priv struct LuaRng {
+    pub s0: u64
+    pub s1: u64
+    pub s2: u64
+    pub s3: u64
+}
+
+@overflow(wrap)
+priv fn lua_rng_next(mut r: LuaRng) -> u64 {
+    let state0 = r.s0
+    let state1 = r.s1
+    let state2 = r.s2 ^ state0
+    let state3 = r.s3 ^ state1
+    let res = std.u64.rotate_left(state1 * 5u64, 7) * 9u64
+    r.s0 = state0 ^ state3
+    r.s1 = state1 ^ state2
+    r.s2 = state2 ^ (state1 << 17)
+    r.s3 = std.u64.rotate_left(state3, 45)
+    res
+}
+
+priv fn lua_rng_seeded(n1: u64, n2: u64) -> LuaRng {
+    let r = LuaRng { s0: n1, s1: 0xffu64, s2: n2, s3: 0u64 }
+    for _ in 0..16 {
+        let _ = lua_rng_next(mut r)
+    }
+    r
+}
+
+priv fn lua_rng_unit(mut r: LuaRng) -> f64 {
+    let bits = lua_rng_next(mut r) >> 11
+    bits.to_f64() * (1.0 / 9007199254740992.0)
+}
+
+@overflow(wrap)
+priv fn lua_rng_project(mut r: LuaRng, span: u64) -> u64 {
+    if span == 0u64 {
+        return 0u64
+    }
+    let lim = span
+    lim = lim | (lim >> 1)
+    lim = lim | (lim >> 2)
+    lim = lim | (lim >> 4)
+    lim = lim | (lim >> 8)
+    lim = lim | (lim >> 16)
+    lim = lim | (lim >> 32)
+    let ran = lua_rng_next(mut r) & lim
+    while ran > span {
+        ran = lua_rng_next(mut r) & lim
+    }
+    ran
+}
+
+priv fn int_idiv(a: i64, b: i64) -> i64 fails { LuaErr } {
+    if b == 0 {
+        fail runtime_err("attempt to divide by zero")
+    }
+    if a == std.i64.MIN && b == -1 {
+        return std.i64.MIN
+    }
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn int_mod(a: i64, b: i64) -> i64 fails { LuaErr } {
+    if b == 0 {
+        fail runtime_err("attempt to perform 'n%0'")
+    }
+    if a == std.i64.MIN && b == -1 {
+        return 0
+    }
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
+}
+
+priv fn lua_shift_left(x: i64, y: i64) -> i64 {
+    if y < 0 {
+        if y <= -64 { return 0 }
+        (x.to_u64() >> (-y).to_u64()).to_i64()
+    } else {
+        if y >= 64 { return 0 }
+        (x.to_u64() << y.to_u64()).to_i64()
+    }
+}
+
+priv fn lua_shift_right(x: i64, y: i64) -> i64 {
+    if y == std.i64.MIN { return 0 }
+    lua_shift_left(x, -y)
+}
+
 priv fn values_rawequal(a: Val, b: Val) -> bool {
     match a {
         .Nil => b is .Nil,
         .Bool(x) => if b is .Bool(y) { x == y } else { false },
-        .Num(x) => if b is .Num(y) { x == y } else { false },
+        .Int(x) => match b {
+            .Int(y) => x == y,
+            .Float(y) => int_eq_float(x, y),
+            _ => false,
+        },
+        .Float(x) => match b {
+            .Float(y) => x == y,
+            .Int(y) => int_eq_float(y, x),
+            _ => false,
+        },
         .Str(x) => if b is .Str(y) { x == y } else { false },
         .Table(x) => if b is .Table(y) { x == y } else { false },
         .Closure(x) => if b is .Closure(y) { x == y } else { false },
@@ -1144,15 +1568,20 @@ priv fn values_rawequal(a: Val, b: Val) -> bool {
     }
 }
 
-priv fn num_key_bits(x: f64) -> u64 {
-    if x == 0.0 { 0 } else { x.to_bits() }
-}
-
-priv fn Val.to_key(v: Val) -> Option<Key> {
+priv fn val_to_key(v: Val) -> Option<Key> {
     match v {
         .Nil => .None,
         .Bool(b) => .Some(.Bool(b)),
-        .Num(x) => if std.f64.is_nan(x) { .None } else { .Some(.Num(num_key_bits(x))) },
+        .Int(i) => .Some(.Int(i)),
+        .Float(x) => {
+            if std.f64.is_nan(x) {
+                .None
+            } else if float_to_exact_i64(x) is .Some(i) {
+                .Some(.Int(i))
+            } else {
+                .Some(.Float(x.to_bits()))
+            }
+        },
         .Str(id) => .Some(.Str(id)),
         .Table(t) => .Some(.Table(t)),
         .Closure(c) => .Some(.Closure(c)),
@@ -1160,10 +1589,11 @@ priv fn Val.to_key(v: Val) -> Option<Key> {
     }
 }
 
-priv fn key_to_value(k: Key) -> Val {
+priv fn key_to_value_for(version: Version, k: Key) -> Val {
     match k {
         .Bool(b) => .Bool(b),
-        .Num(bits) => .Num(std.f64.from_bits(bits)),
+        .Int(i) => if version_has_int(version) { .Int(i) } else { .Float(i.to_f64()) },
+        .Float(bits) => .Float(std.f64.from_bits(bits)),
         .Str(id) => .Str(id),
         .Table(t) => .Table(t),
         .Closure(c) => .Closure(c),
@@ -1218,24 +1648,6 @@ priv fn slice_bytes(bs: [u8], from: u64, to: u64) -> Vec<u8> {
     out
 }
 
-priv fn f64_to_i64(x: f64) -> i64 {
-    if std.f64.is_nan(x) { return 0 }
-    if x >= 9223372036854775808.0 { return std.i64.MAX }
-    if x <= -9223372036854775808.0 { return std.i64.MIN }
-    std.f64.trunc(x).to_i64()
-}
-
-priv fn f64_to_u32_bit(x: f64) -> u32 {
-    if !std.f64.is_finite(x) { return 0 }
-    let truncated = std.f64.trunc(x)
-    let m: f64 = 4294967296.0
-    let r = truncated - std.f64.floor(truncated / m) * m
-    if r < 0.0 { r = r + m }
-    if r >= m { r = r - m }
-    if r < 0.0 || !std.f64.is_finite(r) { return 0 }
-    r.to_u64().to_u32()
-}
-
 // ============================================================================
 // Lua tables (SipHash-1-3 keyed + per-probe step charging + tombstone compact)
 // ============================================================================
@@ -1268,7 +1680,7 @@ priv fn rehash_table(
         tbl.entries = []
         tbl.buckets = []
         if tbl.array_live == 0 {
-            tbl.len_hint = 0
+            tbl.len_hint = .None
         }
         return true
     }
@@ -1347,19 +1759,11 @@ priv fn table_array_bytes(len: u64) -> u64 {
     std.u64.saturating_mul(slots, ARRAY_SLOT_BYTES)
 }
 
-/// Convert an exact integer `f64` in `1..=MAX_ARENA_LEN` to its 1-based array index.
-priv fn array_index_of_f64(x: f64) -> Option<u64> {
-    if !(x >= 1.0 && x <= MAX_ARENA_LEN.to_f64()) {
-        return .None
-    }
-    let i = x.to_u64()
-    if i.to_f64() == x { .Some(i) } else { .None }
-}
-
 /// Return the 1-based array index for `key` when it is an exact integer in `1..=MAX_ARENA_LEN`.
 priv fn array_index_of_key(key: Key) -> Option<u64> {
-    if key is .Num(bits) {
-        array_index_of_f64(std.f64.from_bits(bits))
+    if key is .Int(i) && i >= 1 {
+        let u = i.to_u64()
+        if u <= MAX_ARENA_LEN { .Some(u) } else { .None }
     } else {
         .None
     }
@@ -1387,26 +1791,26 @@ priv fn Table.has_int_key(
     i: u64,
     mut b: Budget,
 ) -> bool fails { LuaErr } {
-    !(tbl.rawget_key(sip, .Num(num_key_bits(i.to_f64())), mut b)? is .Nil)
+    !(tbl.rawget_key(sip, .Int(i.to_i64()), mut b)? is .Nil)
 }
 
 priv fn Table.note_len_insert(mut tbl: Table, key: Key) {
-    if tbl.len_hint > 0 && tbl.len_hint < MAX_LEN_PROBE - 1 {
-        let next = tbl.len_hint + 1
-        if key == .Num(num_key_bits(next.to_f64())) {
-            tbl.len_hint = next
+    if tbl.len_hint is .Some(hint) && hint > 0 && hint < MAX_LEN_PROBE - 1 {
+        let next = hint + 1
+        if key == .Int(next.to_i64()) {
+            tbl.len_hint = .Some(next)
         }
     }
 }
 
 priv fn Table.note_len_delete(mut tbl: Table, key: Key) {
-    if tbl.len_hint == 0 {
+    let .Some(hint) = tbl.len_hint else {
         return
     }
-    if table_total_live(tbl) == 0 || key == .Num(num_key_bits(1.0)) {
-        tbl.len_hint = 0
-    } else if key == .Num(num_key_bits(tbl.len_hint.to_f64())) {
-        tbl.len_hint -= 1
+    if table_total_live(tbl) == 0 || key == .Int(1) {
+        tbl.len_hint = .None
+    } else if key == .Int(hint.to_i64()) {
+        tbl.len_hint = if hint > 1 { .Some(hint - 1) } else { .None }
     }
 }
 
@@ -1548,7 +1952,7 @@ priv fn Table.rawset_key(
 }
 
 priv fn table_rawget(mut vm: VmState, tid: u32, key: Val) -> Val fails { LuaErr } {
-    match key.to_key() {
+    match val_to_key(key) {
         .Some(k) => vm.tables[tid.to_u64()].rawget_key(vm.hash_key, k, mut vm.budget)?,
         .None => .Nil,
     }
@@ -1562,8 +1966,7 @@ priv fn table_rawget_str(mut vm: VmState, tid: u32, s: str) -> Val fails { LuaEr
 }
 
 priv fn table_rawget_int(mut vm: VmState, tid: u32, i: i64) -> Val fails { LuaErr } {
-    let k: Key = .Num(num_key_bits(i.to_f64()))
-    vm.tables[tid.to_u64()].rawget_key(vm.hash_key, k, mut vm.budget)?
+    vm.tables[tid.to_u64()].rawget_key(vm.hash_key, .Int(i), mut vm.budget)?
 }
 
 priv fn table_rawset(mut vm: VmState, tid: u32, key: Val, val: Val) fails { LuaErr } {
@@ -1573,15 +1976,18 @@ priv fn table_rawset(mut vm: VmState, tid: u32, key: Val, val: Val) fails { LuaE
             vm.error_val = .None
             fail runtime_err("table index is nil")
         },
-        .Num(x) => {
+        .Float(x) => {
             if std.f64.is_nan(x) {
                 vm.error_val = .None
                 fail runtime_err("table index is NaN")
             }
-            let k: Key = .Num(num_key_bits(x))
+            let k: Key = match float_to_exact_i64(x) {
+                .Some(i) => .Int(i),
+                .None => .Float(x.to_bits()),
+            }
             vm.tables[ti].rawset_key(vm.hash_key, k, val, mut vm.budget)?
         },
-        _ => match key.to_key() {
+        _ => match val_to_key(key) {
             .Some(k) => vm.tables[ti].rawset_key(vm.hash_key, k, val, mut vm.budget)?,
             .None => {
                 vm.error_val = .None
@@ -1597,8 +2003,7 @@ priv fn table_rawset_str(mut vm: VmState, tid: u32, s: str, val: Val) fails { Lu
 }
 
 priv fn table_rawset_int(mut vm: VmState, tid: u32, i: i64, val: Val) fails { LuaErr } {
-    let k: Key = .Num(num_key_bits(i.to_f64()))
-    vm.tables[tid.to_u64()].rawset_key(vm.hash_key, k, val, mut vm.budget)?
+    vm.tables[tid.to_u64()].rawset_key(vm.hash_key, .Int(i), val, mut vm.budget)?
 }
 
 priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
@@ -1606,8 +2011,7 @@ priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
     if table_total_live(vm.tables[ti]) == 0 {
         return 0
     }
-    let hint = vm.tables[ti].len_hint
-    if hint > 0 && hint < MAX_LEN_PROBE {
+    if vm.tables[ti].len_hint is .Some(hint) && hint > 0 && hint < MAX_LEN_PROBE {
         if vm.tables[ti].has_int_key(vm.hash_key, hint, mut vm.budget)?
             && !vm.tables[ti].has_int_key(vm.hash_key, hint + 1, mut vm.budget)?
         {
@@ -1615,7 +2019,7 @@ priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
         }
     }
     if !vm.tables[ti].has_int_key(vm.hash_key, 1, mut vm.budget)? {
-        vm.tables[ti].len_hint = 0
+        vm.tables[ti].len_hint = .None
         return 0
     }
     let lo: u64 = 1
@@ -1629,7 +2033,7 @@ priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
         while vm.tables[ti].has_int_key(vm.hash_key, candidate, mut vm.budget)? {
             candidate += 1
         }
-        vm.tables[ti].len_hint = 0
+        vm.tables[ti].len_hint = .None
         return candidate - 1
     }
     while hi - lo > 1 {
@@ -1640,7 +2044,7 @@ priv fn table_rawlen(mut vm: VmState, tid: u32) -> u64 fails { LuaErr } {
             hi = mid
         }
     }
-    vm.tables[ti].len_hint = lo
+    vm.tables[ti].len_hint = .Some(lo)
     lo
 }
 
@@ -1649,7 +2053,7 @@ priv fn table_next(mut vm: VmState, tid: u32, key: Val) -> Option<(Val, Val)> fa
     let alen: u64 = vm.tables[ti].array.len()
     let (arr_start, hash_start): (u64, u64) = match key {
         .Nil => (0, 0),
-        _ => match key.to_key() {
+        _ => match val_to_key(key) {
             .Some(k) => if array_index_of_key(k) is .Some(idx) && idx <= alen {
                 (idx, 0)
             } else {
@@ -1665,7 +2069,7 @@ priv fn table_next(mut vm: VmState, tid: u32, key: Val) -> Option<(Val, Val)> fa
     while ai < alen {
         let av = vm.tables[ti].array[ai]
         if !(av is .Nil) {
-            return .Some((.Num((ai + 1).to_f64()), av))
+            return .Some((vm_num_int(vm, (ai + 1).to_i64()), av))
         }
         budget_charge_steps(mut vm.budget, 1)?
         ai += 1
@@ -1675,7 +2079,7 @@ priv fn table_next(mut vm: VmState, tid: u32, key: Val) -> Option<(Val, Val)> fa
     while i < n {
         let ev: Val = vm.tables[ti].entries[i].val
         if !(ev is .Nil) {
-            return .Some((key_to_value(vm.tables[ti].entries[i].key), ev))
+            return .Some((key_to_value_for(vm.version, vm.tables[ti].entries[i].key), ev))
         }
         budget_charge_steps(mut vm.budget, 1)?
         i += 1

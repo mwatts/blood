@@ -1,0 +1,348 @@
+/// Lua 5.3/5.4 `utf8` standard library and UTF-8 encoding/decoding helpers.
+namespace lua
+
+/// Lua 5.3/5.4 `utf8.charpattern`: matches exactly one UTF-8 byte sequence.
+priv const UTF8_CHARPATTERN: [u8; 14] = [
+    '[', 0x00, '-', 0x7f, 0xc2, '-', 0xfd, ']', '[', 0x80, '-', 0xbf, ']', '*',
+]
+
+/// Maximum code point accepted by Lua 5.4 `\u{...}` and `utf8.char` (`2^31 - 1`; Lua 5.3 caps at
+/// `MAX_UNICODE`).
+priv const MAX_UTF8_EXTENDED: u32 = 0x7fff_ffffu32
+
+/// Maximum standard Unicode scalar value (`0x10FFFF`).
+priv const MAX_UNICODE: u32 = 0x10_ffffu32
+
+/// Encode `cp` (`0..=0x7FFFFFFF`) into original 1..6-byte UTF-8 into `buf`, returning byte count.
+priv fn encode_utf8_extended(cp: u32, mut buf: [u8; 6]) -> u64 {
+    if cp < 0x80 {
+        buf[0] = cp.to_u8()
+        return 1
+    }
+    if cp < 0x800 {
+        buf[0] = (0xc0u32 | (cp >> 6)).to_u8()
+        buf[1] = (0x80u32 | (cp & 0x3f)).to_u8()
+        return 2
+    }
+    if cp < 0x1_0000 {
+        buf[0] = (0xe0u32 | (cp >> 12)).to_u8()
+        buf[1] = (0x80u32 | ((cp >> 6) & 0x3f)).to_u8()
+        buf[2] = (0x80u32 | (cp & 0x3f)).to_u8()
+        return 3
+    }
+    if cp < 0x20_0000 {
+        buf[0] = (0xf0u32 | (cp >> 18)).to_u8()
+        buf[1] = (0x80u32 | ((cp >> 12) & 0x3f)).to_u8()
+        buf[2] = (0x80u32 | ((cp >> 6) & 0x3f)).to_u8()
+        buf[3] = (0x80u32 | (cp & 0x3f)).to_u8()
+        return 4
+    }
+    if cp < 0x400_0000 {
+        buf[0] = (0xf8u32 | (cp >> 24)).to_u8()
+        buf[1] = (0x80u32 | ((cp >> 18) & 0x3f)).to_u8()
+        buf[2] = (0x80u32 | ((cp >> 12) & 0x3f)).to_u8()
+        buf[3] = (0x80u32 | ((cp >> 6) & 0x3f)).to_u8()
+        buf[4] = (0x80u32 | (cp & 0x3f)).to_u8()
+        return 5
+    }
+    buf[0] = (0xfcu32 | (cp >> 30)).to_u8()
+    buf[1] = (0x80u32 | ((cp >> 24) & 0x3f)).to_u8()
+    buf[2] = (0x80u32 | ((cp >> 18) & 0x3f)).to_u8()
+    buf[3] = (0x80u32 | ((cp >> 12) & 0x3f)).to_u8()
+    buf[4] = (0x80u32 | ((cp >> 6) & 0x3f)).to_u8()
+    buf[5] = (0x80u32 | (cp & 0x3f)).to_u8()
+    6
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xc0u8) == 0x80u8
+}
+
+/// Decoding mode for `decode_utf8_lua`.
+@derive(Copy, Eq)
+priv enum Utf8Mode {
+    Strict
+    Lax
+}
+
+/// Decode one UTF-8 character starting at `bs[pos]`.
+/// `Utf8Mode.Strict` enforces RFC 3629 (`<= 0x10FFFF`, no surrogates, no overlongs).
+/// `Utf8Mode.Lax` (`lax = true` in Lua 5.4) allows up to 6-byte extended UTF-8
+/// (`<= 0x7FFFFFFF`, including surrogates) while still rejecting overlong encodings.
+/// Returns `.Some((codepoint, next_pos))` or `.None` on invalid encoding.
+priv fn decode_utf8_lua(bs: [u8], pos: u64, mode: Utf8Mode) -> Option<(u32, u64)> {
+    let n = bs.len()
+    if pos >= n {
+        return .None
+    }
+    let c = bs[pos]
+    if c < 0x80 {
+        return .Some((c.to_u32(), pos + 1))
+    }
+    let (extra, min_cp, init_val): (u64, u32, u32) = if c >= 0xc2 && c <= 0xdf {
+        (1, 0x80u32, (c & 0x1fu8).to_u32())
+    } else if c >= 0xe0 && c <= 0xef {
+        (2, 0x800u32, (c & 0x0fu8).to_u32())
+    } else if c >= 0xf0 && c <= 0xf7 {
+        (3, 0x1_0000u32, (c & 0x07u8).to_u32())
+    } else if mode == .Lax && c >= 0xf8 && c <= 0xfb {
+        (4, 0x20_0000u32, (c & 0x03u8).to_u32())
+    } else if mode == .Lax && c >= 0xfc && c <= 0xfd {
+        (5, 0x400_0000u32, (c & 0x01u8).to_u32())
+    } else {
+        return .None
+    }
+    if pos + extra >= n {
+        return .None
+    }
+    let cp = init_val
+    for i in 1..(extra + 1) {
+        let cb = bs[pos + i]
+        if !is_utf8_cont(cb) {
+            return .None
+        }
+        cp = (cp << 6) | (cb & 0x3fu8).to_u32()
+    }
+    if cp < min_cp {
+        return .None
+    }
+    if mode == .Strict {
+        if cp > MAX_UNICODE || (cp >= 0xd800 && cp <= 0xdfff) {
+            return .None
+        }
+    }
+    .Some((cp, pos + extra + 1))
+}
+
+priv fn call_utf8_codepoint(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails { LuaErr } {
+    let sid = need_str(mut vm, args, 0, "codepoint")?
+    let len = vm.strings[sid.to_u64()].len()
+    let posi = resolve_rel_pos(opt_int(mut vm, args, 1, 1, "codepoint")?, len)
+    let pose = if args.len() >= 3 && !(args[2] is .Nil) {
+        resolve_rel_pos(need_int(mut vm, args, 2, "codepoint")?, len)
+    } else {
+        posi
+    }
+    let mode: Utf8Mode = if version_at_least(vm.version, .V54) && args.len() >= 4 && is_truthy(args[3]) {
+        .Lax
+    } else {
+        .Strict
+    }
+    let oob_msg = if version_at_least(vm.version, .V54) { "out of bounds" } else { "out of range" }
+    if posi < 1 {
+        fail runtime_err("bad argument #2 to 'codepoint' ($oob_msg)")
+    }
+    if pose > len.to_i64() {
+        fail runtime_err("bad argument #3 to 'codepoint' ($oob_msg)")
+    }
+    if posi > pose {
+        return vals_plain([])
+    }
+    let cur = (posi - 1).to_u64()
+    let end = pose.to_u64()
+    let out: Vec<Val> = []
+    let charged: u64 = 0
+    let res: Result<(), LuaErr> = try {
+        while cur < end {
+            budget_charge_steps(mut vm.budget, 1)?
+            if out.len() >= 8000 {
+                fail runtime_err("string slice too long")
+            }
+            let .Some((cp, next_pos)) = decode_utf8_lua(vm.strings[sid.to_u64()], cur, mode) else {
+                fail runtime_err("invalid UTF-8 code")
+            }
+            budget_charge_mem(mut vm.budget, 16)?
+            charged += 16
+            out.push(.Int(cp.to_i64()))
+            cur = next_pos
+        }
+    }
+    match res {
+        .Ok(()) => ChargedVals { vals: move out, bytes: charged },
+        .Err(e) => {
+            budget_release_mem(mut vm.budget, charged)
+            fail e
+        },
+    }
+}
+
+priv fn call_utf8(
+    mut vm: VmState,
+    native: Utf8Fn,
+    closure_id: u32,
+    move args: Vec<Val>,
+) -> ChargedVals fails { LuaErr } {
+    let vals: Vec<Val> = match native {
+        .Codepoint => return call_utf8_codepoint(mut vm, move args)?,
+        .Char => {
+            let n = args.len()
+            budget_charge_steps(mut vm.budget, 1 + n)?
+            let out = buf_new()
+            let res: Result<(), LuaErr> = try {
+                let tmp: [u8; 6] = [0; 6]
+                let max_cp: i64 = if version_at_least(vm.version, .V54) {
+                    MAX_UTF8_EXTENDED.to_i64()
+                } else {
+                    MAX_UNICODE.to_i64()
+                }
+                for i in 0..n {
+                    let v = need_int(mut vm, args, i, "char")?
+                    if v < 0 || v > max_cp {
+                        fail runtime_err("bad argument to 'char' (value out of range)")
+                    }
+                    let w = encode_utf8_extended(v.to_u32(), mut tmp)
+                    buf_push_bytes(mut vm.budget, mut out, tmp[0..w])?
+                }
+            }
+            budget_release_mem(mut vm.budget, out.charged)
+            res?
+            [.Str(intern_vec(mut vm, out.bytes.into_vec())?)]
+        },
+        .Codes => {
+            let sid = need_str(mut vm, args, 0, "codes")?
+            let lax = version_at_least(vm.version, .V54) && args.len() >= 2 && is_truthy(args[1])
+            let u_lax = new_closed_upval(mut vm, .Bool(lax))?
+            let cid = push_closure(mut vm, .Native(.Utf8(.CodesIter)), [u_lax])?
+            let init_pos: i64 = if version_at_least(vm.version, .V54) { -1 } else { 0 }
+            [.Closure(cid), .Str(sid), .Int(init_pos)]
+        },
+        .CodesIter => {
+            let ci = closure_id.to_u64()
+            let u_lax = vm.closures[ci].upvals[0].to_u64()
+            let mode: Utf8Mode = match vm.upvals[u_lax] {
+                .Closed(.Bool(true)) => .Lax,
+                .Closed(_) | .Open(_) => .Strict,
+            }
+            let sid = need_str(mut vm, args, 0, "codes")?
+            let len = vm.strings[sid.to_u64()].len()
+            let pos: u64 = if args.len() < 2 || args[1] is .Nil {
+                0
+            } else {
+                let p = need_int(mut vm, args, 1, "codes")?
+                if p <= 0 {
+                    0
+                } else {
+                    let prev = (p - 1).to_u64()
+                    if prev >= len {
+                        return vals_plain([.Nil])
+                    }
+                    match decode_utf8_lua(vm.strings[sid.to_u64()], prev, mode) {
+                        .Some((_, next_pos)) => next_pos,
+                        .None => {
+                            let next = prev + 1
+                            while next < len && is_utf8_cont(vm.strings[sid.to_u64()][next]) {
+                                budget_charge_steps(mut vm.budget, 1)?
+                                next += 1
+                            }
+                            next
+                        },
+                    }
+                }
+            }
+            if pos >= len {
+                return vals_plain([.Nil])
+            }
+            budget_charge_steps(mut vm.budget, 1)?
+            let .Some((cp, next_pos)) = decode_utf8_lua(vm.strings[sid.to_u64()], pos, mode) else {
+                fail runtime_err("invalid UTF-8 code")
+            }
+            if next_pos < len && is_utf8_cont(vm.strings[sid.to_u64()][next_pos]) {
+                fail runtime_err("invalid UTF-8 code")
+            }
+            [.Int((pos + 1).to_i64()), .Int(cp.to_i64())]
+        },
+        .Len => {
+            let sid = need_str(mut vm, args, 0, "len")?
+            let len = vm.strings[sid.to_u64()].len()
+            let posi = resolve_rel_pos(opt_int(mut vm, args, 1, 1, "len")?, len)
+            let pose = resolve_rel_pos(opt_int(mut vm, args, 2, -1, "len")?, len)
+            let mode: Utf8Mode = if version_at_least(vm.version, .V54) && args.len() >= 4 && is_truthy(args[3]) {
+                .Lax
+            } else {
+                .Strict
+            }
+            let oob_msg = if version_at_least(vm.version, .V54) { "out of bounds" } else { "out of range" }
+            if posi < 1 || posi > len.to_i64() + 1 {
+                fail runtime_err("bad argument #2 to 'len' (initial position $oob_msg)")
+            }
+            if pose > len.to_i64() {
+                fail runtime_err("bad argument #3 to 'len' (final position $oob_msg)")
+            }
+            if posi > pose {
+                return vals_plain([.Int(0)])
+            }
+            let cur = (posi - 1).to_u64()
+            let end = pose.to_u64()
+            let count: i64 = 0
+            while cur < end {
+                budget_charge_steps(mut vm.budget, 1)?
+                match decode_utf8_lua(vm.strings[sid.to_u64()], cur, mode) {
+                    .Some((_, next_pos)) => {
+                        count += 1
+                        cur = next_pos
+                    },
+                    .None => return vals_plain([.Nil, .Int((cur + 1).to_i64())]),
+                }
+            }
+            [.Int(count)]
+        },
+        .Offset => {
+            let sid = need_str(mut vm, args, 0, "offset")?
+            let len = vm.strings[sid.to_u64()].len()
+            let n = need_int(mut vm, args, 1, "offset")?
+            let def_i: i64 = if n >= 0 { 1 } else { len.to_i64() + 1 }
+            let posi = resolve_rel_pos(opt_int(mut vm, args, 2, def_i, "offset")?, len)
+            let oob_msg = if version_at_least(vm.version, .V54) { "out of bounds" } else { "out of range" }
+            if posi < 1 || posi > len.to_i64() + 1 {
+                fail runtime_err("bad argument #3 to 'offset' (position $oob_msg)")
+            }
+            let pos = (posi - 1).to_u64()
+            if n == 0 {
+                while pos > 0 && pos < len && is_utf8_cont(vm.strings[sid.to_u64()][pos]) {
+                    budget_charge_steps(mut vm.budget, 1)?
+                    pos -= 1
+                }
+                return vals_plain([.Int((pos + 1).to_i64())])
+            }
+            if pos < len && is_utf8_cont(vm.strings[sid.to_u64()][pos]) {
+                fail runtime_err("initial position is a continuation byte")
+            }
+            if n < 0 {
+                let rem = n
+                while rem < 0 && pos > 0 {
+                    loop {
+                        budget_charge_steps(mut vm.budget, 1)?
+                        pos -= 1
+                        if pos == 0 || !is_utf8_cont(vm.strings[sid.to_u64()][pos]) {
+                            break
+                        }
+                    }
+                    rem += 1
+                }
+                if rem == 0 {
+                    [.Int((pos + 1).to_i64())]
+                } else {
+                    [.Nil]
+                }
+            } else {
+                let rem = n - 1
+                while rem > 0 && pos < len {
+                    loop {
+                        budget_charge_steps(mut vm.budget, 1)?
+                        pos += 1
+                        if pos >= len || !is_utf8_cont(vm.strings[sid.to_u64()][pos]) {
+                            break
+                        }
+                    }
+                    rem -= 1
+                }
+                if rem == 0 {
+                    [.Int((pos + 1).to_i64())]
+                } else {
+                    [.Nil]
+                }
+            }
+        },
+    }
+    vals_plain(move vals)
+}

@@ -533,7 +533,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `git.config` (early): lexes Git config bytes
 - `jni` (early): Java Native Interface bindings
 - `log`: where `std.Log` output goes: stderr, files or memory
-- `lua` (early): sandboxed Lua 5.1 interpreter
+- `lua` (early): sandboxed Lua 5.1-5.4 interpreter
 - `metrics` (early): Prometheus counters, gauges and histograms
 - `objc`: Objective-C interop
 - `otel` (early): OpenTelemetry tracing and codecs
