@@ -1,4 +1,4 @@
-/// Lua 5.1 lexer (binary-safe strings, long brackets, numeric scanner, line tracking).
+/// Multi-version Lua lexer (5.1 default; 5.2/5.3/5.4 syntax gated by `Version`).
 namespace lua
 
 @derive(Copy, Eq)
@@ -13,6 +13,7 @@ priv enum TokKind {
     KwFalse
     KwFor
     KwFunction
+    KwGoto
     KwIf
     KwIn
     KwLocal
@@ -30,9 +31,15 @@ priv enum TokKind {
     Minus
     Star
     Slash
+    SlashSlash
     Percent
     Caret
     Hash
+    Amp
+    Pipe
+    Tilde
+    LtLt
+    GtGt
     EqEq
     TildeEq
     LtEq
@@ -48,13 +55,15 @@ priv enum TokKind {
     RBracket
     Semi
     Colon
+    ColonColon
     Comma
     Dot
     DotDot
     DotDotDot
     // Literals & identifiers
     Ident
-    Number
+    Int
+    Float
     String
     Eof
 }
@@ -63,12 +72,13 @@ priv struct Token {
     pub kind: TokKind
     pub line: u32
     pub end_line: u32
+    pub int_val: i64
     pub num: f64
     pub bytes: Vec<u8>
 }
 
 priv fn Token.simple(kind: TokKind, line: u32) -> Token {
-    Token { kind, line, end_line: line, num: 0.0, bytes: [] }
+    Token { kind, line, end_line: line, int_val: 0, num: 0.0, bytes: [] }
 }
 
 @derive(Copy, Eq)
@@ -82,6 +92,7 @@ priv struct LexCursor {
     pub pos: u64
     pub line: u32
     pub budget: Budget
+    pub version: Version
 }
 
 priv fn LexCursor.err(c: LexCursor, detail: str) -> LuaErr {
@@ -121,7 +132,7 @@ priv fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || std.text.is_ascii_digit(b)
 }
 
-priv fn keyword_of(bs: [u8]) -> Option<TokKind> {
+priv fn keyword_of(bs: [u8], version: Version) -> Option<TokKind> {
     if std.bytes.eq(bs, b"and") { return .Some(.KwAnd) }
     if std.bytes.eq(bs, b"break") { return .Some(.KwBreak) }
     if std.bytes.eq(bs, b"do") { return .Some(.KwDo) }
@@ -131,6 +142,7 @@ priv fn keyword_of(bs: [u8]) -> Option<TokKind> {
     if std.bytes.eq(bs, b"false") { return .Some(.KwFalse) }
     if std.bytes.eq(bs, b"for") { return .Some(.KwFor) }
     if std.bytes.eq(bs, b"function") { return .Some(.KwFunction) }
+    if version_at_least(version, .V52) && std.bytes.eq(bs, b"goto") { return .Some(.KwGoto) }
     if std.bytes.eq(bs, b"if") { return .Some(.KwIf) }
     if std.bytes.eq(bs, b"in") { return .Some(.KwIn) }
     if std.bytes.eq(bs, b"local") { return .Some(.KwLocal) }
@@ -220,7 +232,14 @@ priv fn LexCursor.read_long(
     fail LexCursor.err_at(start_line, "unfinished long comment near <eof>")
 }
 
-priv fn LexCursor.read_short_string(
+priv fn LexCursor.esc_err(c: LexCursor, src: [u8], tok_start: u64, err_end: u64, detail: str) -> LuaErr {
+    let ep = if err_end > src.len() { src.len() } else { err_end }
+    let lo = if ep > tok_start + 80 { ep - 80 } else { tok_start }
+    let near = bytes_to_str(src[lo..ep])
+    c.err("$detail near '$near'")
+}
+
+priv fn read_short_string(
     mut c: LexCursor,
     src: [u8],
     quote: u8,
@@ -228,6 +247,7 @@ priv fn LexCursor.read_short_string(
     let out: Vec<u8> = []
     let rem: u64 = budget_remaining_mem(c.budget)
     let max_payload: u64 = if rem > 32 { rem - 32u64 } else { 0 }
+    let tok_start: u64 = c.pos
     c.pos += 1
     while c.pos < src.len() {
         budget_charge_steps(mut c.budget, 1)?
@@ -239,7 +259,8 @@ priv fn LexCursor.read_short_string(
         if b == '\n' || b == '\r' {
             fail c.err("unfinished string near <eof>")
         }
-        if out.len() >= max_payload {
+        let is_z_esc: bool = version_at_least(c.version, .V52) && b == '\\' && c.pos + 1 < src.len() && src[c.pos + 1] == 'z'
+        if !is_z_esc && out.len() >= max_payload {
             fail limit_err("script exceeded maximum memory limit")
         }
         if b == '\\' {
@@ -264,8 +285,70 @@ priv fn LexCursor.read_short_string(
                     else { e }
                 out.push(ch)
                 c.pos += 1
-            }
-            else if std.text.is_ascii_digit(e) {
+            } else if e == 'x' && version_at_least(c.version, .V52) {
+                c.pos += 1
+                if c.pos >= src.len() {
+                    fail c.esc_err(src, tok_start, src.len(), "hexadecimal digit expected")
+                }
+                let .Some(hi) = hex_digit(src[c.pos]) else {
+                    fail c.esc_err(src, tok_start, c.pos + 1, "hexadecimal digit expected")
+                }
+                if c.pos + 1 >= src.len() {
+                    fail c.esc_err(src, tok_start, src.len(), "hexadecimal digit expected")
+                }
+                let .Some(lo) = hex_digit(src[c.pos + 1]) else {
+                    fail c.esc_err(src, tok_start, c.pos + 2, "hexadecimal digit expected")
+                }
+                out.push((hi << 4) | lo)
+                c.pos += 2
+            } else if e == 'u' && version_at_least(c.version, .V53) {
+                c.pos += 1
+                if c.pos >= src.len() || src[c.pos] != '{' {
+                    fail c.esc_err(src, tok_start, c.pos + 1, "missing '{'")
+                }
+                c.pos += 1
+                let max_cp: u64 = if version_at_least(c.version, .V54) {
+                    MAX_UTF8_EXTENDED.to_u64()
+                } else {
+                    MAX_UNICODE.to_u64()
+                }
+                let cp: u64 = 0
+                let digits: u64 = 0
+                while c.pos < src.len() {
+                    let .Some(d) = hex_digit(src[c.pos]) else { break }
+                    digits += 1
+                    cp = (cp << 4) | d.to_u64()
+                    if cp > max_cp {
+                        fail c.esc_err(src, tok_start, c.pos + 1, "UTF-8 value too large")
+                    }
+                    c.pos += 1
+                }
+                if digits == 0 {
+                    fail c.esc_err(src, tok_start, c.pos + 1, "hexadecimal digit expected")
+                }
+                if c.pos >= src.len() || src[c.pos] != '}' {
+                    fail c.esc_err(src, tok_start, c.pos + 1, "missing '}'")
+                }
+                c.pos += 1
+                let ubuf: [u8; 6] = [0; 6]
+                let ulen = encode_utf8_extended(cp.to_u32(), mut ubuf)
+                if out.len() + ulen > max_payload {
+                    fail limit_err("script exceeded maximum memory limit")
+                }
+                for ui in 0..ulen {
+                    out.push(ubuf[ui])
+                }
+            } else if e == 'z' && version_at_least(c.version, .V52) {
+                c.pos += 1
+                while c.pos < src.len() && is_ascii_space(src[c.pos]) {
+                    budget_charge_steps(mut c.budget, 1)?
+                    if src[c.pos] == '\n' || src[c.pos] == '\r' {
+                        c.skip_newline(src)
+                    } else {
+                        c.pos += 1
+                    }
+                }
+            } else if std.text.is_ascii_digit(e) {
                 let acc: u64 = 0
                 let count: u64 = 0
                 while count < 3 && c.pos < src.len() && std.text.is_ascii_digit(src[c.pos]) {
@@ -274,12 +357,14 @@ priv fn LexCursor.read_short_string(
                     count += 1
                 }
                 if acc > 255 {
-                    fail c.err("escape sequence too large")
+                    fail c.esc_err(src, tok_start, c.pos + 1, "decimal escape too large")
                 }
                 out.push(acc.to_u8())
-            } else {
+            } else if c.version == .V51 {
                 out.push(e)
                 c.pos += 1
+            } else {
+                fail c.esc_err(src, tok_start, c.pos + 1, "invalid escape sequence")
             }
         } else {
             out.push(b)
@@ -289,15 +374,174 @@ priv fn LexCursor.read_short_string(
     fail c.err("unfinished string near <eof>")
 }
 
-/// Scan an unsigned Lua 5.1 numeric literal (hex `0x...` or decimal float, stopping before `..`)
-/// starting at `start` within `bs[..end]`. Returns `.Some((value, next_index))` on success.
-/// Whitespace, sign, and trailing-delimiter checks stay with callers.
-priv fn scan_lua_num(bs: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+priv fn hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+@overflow(wrap)
+priv fn wrap_hex_acc(acc: u64, d: u64) -> u64 {
+    (acc << 4) | d
+}
+
+/// Round `(sig, sticky, exp2)` representing `sig * 2^exp2` (plus optional sticky bit below bit 0)
+/// to an exact IEEE-754 binary64 value (round-to-nearest ties-to-even).
+priv fn round_sig_exp2_to_f64(sig_in: u64, sticky_in: bool, exp2_in: i64) -> f64 {
+    if sig_in == 0 {
+        return 0.0
+    }
+    let sig = sig_in
+    let sticky = sticky_in
+    let exp2 = exp2_in
+    // Position MSB at bit 52 (53-bit significand) by normalizing `sig` and adjusting `exp2`.
+    let bit_len: i64 = (64 - sig.leading_zeros()).to_i64()
+    let msb_exp: i64 = exp2 + bit_len - 1
+    if msb_exp > 1023 {
+        return std.f64.INFINITY
+    }
+    if msb_exp < -1075 {
+        return 0.0
+    }
+    // Target LSB binary exponent: `-1074` for subnormals (`msb_exp < -1022`), else `msb_exp - 52`.
+    let target_lsb: i64 = if msb_exp < -1022 { -1074 } else { msb_exp - 52 }
+    let shift: i64 = target_lsb - exp2
+    if shift < 0 {
+        sig = sig << (-shift).to_u64()
+    } else if shift > 0 {
+        // `sig_digits <= 15` caps `bit_len <= 60`, so `msb_exp >= -1075` implies `shift <= 60 < 64`.
+        let s = shift.to_u64()
+        let round_bit = ((sig >> (s - 1)) & 1) != 0
+        let low_mask = if s > 1 { (1u64 << (s - 1)) - 1 } else { 0 }
+        let rem_sticky = sticky || (sig & low_mask) != 0
+        sig = sig >> s
+        if round_bit && (rem_sticky || (sig & 1) != 0) {
+            sig += 1
+        }
+    }
+    if msb_exp < -1022 {
+        if sig >= (1u64 << 52) {
+            return std.f64.from_bits((1u64 << 52) | (sig & ((1u64 << 52) - 1)))
+        }
+        return std.f64.from_bits(sig)
+    }
+    let final_exp = msb_exp
+    if sig >= (1u64 << 53) {
+        sig = sig >> 1
+        final_exp += 1
+        if final_exp > 1023 {
+            return std.f64.INFINITY
+        }
+    }
+    std.f64.from_bits(((final_exp + 1023).to_u64() << 52) | (sig & ((1u64 << 52) - 1)))
+}
+
+/// Scan an unsigned hexadecimal literal starting right after `0x`/`0X`.
+/// Lua 5.1 allows hex integers only (as `Float`); Lua 5.2 adds hex floats (as `Float`);
+/// Lua 5.3/5.4 return wrapping 64-bit `.Int` without `.`/`p` or exact `.Float` otherwise.
+priv fn scan_lua_hex(bs: [u8], start: u64, end: u64, version: Version) -> Option<(LuaNum, u64)> {
+    let k = start
+    let has_digit = false
+    let int_acc: u64 = 0
+    let sig: u64 = 0
+    let sig_digits: u64 = 0
+    let sticky = false
+    let exp2: i64 = 0
+    let max_exp_shift: i64 = 1_000_000_000_000_000i64
+    let is_float = false
+    while k < end {
+        let .Some(d) = hex_digit(bs[k]) else { break }
+        has_digit = true
+        let du = d.to_u64()
+        int_acc = wrap_hex_acc(int_acc, du)
+        if sig != 0 || du != 0 {
+            if sig_digits < 15 {
+                sig = (sig << 4) | du
+                sig_digits += 1
+            } else {
+                if du != 0 { sticky = true }
+                if exp2 < max_exp_shift { exp2 += 4 }
+            }
+        }
+        k += 1
+    }
+    if version_at_least(version, .V52) && k < end && bs[k] == '.' {
+        if !(k + 1 < end && bs[k + 1] == '.') {
+            is_float = true
+            k += 1
+            while k < end {
+                let .Some(d) = hex_digit(bs[k]) else { break }
+                has_digit = true
+                let du = d.to_u64()
+                if sig_digits < 15 {
+                    if sig != 0 || du != 0 {
+                        sig = (sig << 4) | du
+                        sig_digits += 1
+                    }
+                    if exp2 > -max_exp_shift { exp2 -= 4 }
+                } else if du != 0 {
+                    sticky = true
+                }
+                k += 1
+            }
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    if version_at_least(version, .V52) && k < end && (bs[k] == 'p' || bs[k] == 'P') {
+        is_float = true
+        k += 1
+        let exp_neg = false
+        if k < end && (bs[k] == '+' || bs[k] == '-') {
+            exp_neg = bs[k] == '-'
+            k += 1
+        }
+        let ed: u64 = 0
+        let pexp: i64 = 0
+        while k < end && std.text.is_ascii_digit(bs[k]) {
+            ed += 1
+            if pexp < max_exp_shift {
+                pexp = pexp * 10 + (bs[k] - '0').to_i64()
+            }
+            k += 1
+        }
+        if ed == 0 { return .None }
+        if exp_neg { exp2 -= pexp } else { exp2 += pexp }
+    }
+    if !version_has_int(version) {
+        return .Some((.Float(round_sig_exp2_to_f64(sig, sticky, exp2)), k))
+    }
+    if !is_float {
+        return .Some((.Int(int_acc.to_i64()), k))
+    }
+    .Some((.Float(round_sig_exp2_to_f64(sig, sticky, exp2)), k))
+}
+
+@derive(Copy, Eq)
+priv enum NumSign {
+    Positive
+    Negative
+}
+
+/// Scan an unsigned Lua numeric literal (hex integer/float `0x...` or decimal integer/float,
+/// stopping before `..`) starting at `start` within `bs[..end]`.
+/// In 5.3/5.4 when `sign` is `.Negative`, decimal `-9223372036854775808` (`-2^63`) yields
+/// `.Int(std.i64.MIN)` while positive literals overflow to `.Float`.
+priv fn scan_lua_num(bs: [u8], start: u64, end: u64, sign: NumSign, version: Version) -> Option<(LuaNum, u64)> {
     if start >= end {
         return .None
     }
     if end - start >= 2 && bs[start] == '0' && (bs[start + 1] == 'x' || bs[start + 1] == 'X') {
-        return scan_radix_uint(bs, start + 2, end, 16)
+        let .Some((val, next_i)) = scan_lua_hex(bs, start + 2, end, version) else { return .None }
+        if sign == .Positive {
+            return .Some((val, next_i))
+        }
+        return match val {
+            .Int(i) => .Some((.Int(int_neg(i)), next_i)),
+            .Float(f) => .Some((.Float(-f), next_i)),
+        }
     }
     let first: u8 = bs[start]
     if !std.text.is_ascii_digit(first) && first != '.' {
@@ -305,12 +549,24 @@ priv fn scan_lua_num(bs: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
     }
     let k: u64 = start
     let has_digit: bool = false
+    let is_float: bool = false
+    let uacc: u64 = 0
+    let u_overflow: bool = false
     while k < end && std.text.is_ascii_digit(bs[k]) {
         has_digit = true
+        let d = (bs[k] - '0').to_u64()
+        if !u_overflow {
+            if uacc <= (std.u64.MAX - d) / 10 {
+                uacc = uacc * 10 + d
+            } else {
+                u_overflow = true
+            }
+        }
         k += 1
     }
     if k < end && bs[k] == '.' {
         if !(k + 1 < end && bs[k + 1] == '.') {
+            is_float = true
             k += 1
             while k < end && std.text.is_ascii_digit(bs[k]) {
                 has_digit = true
@@ -322,6 +578,7 @@ priv fn scan_lua_num(bs: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
         return .None
     }
     if k < end && (bs[k] == 'e' || bs[k] == 'E') {
+        is_float = true
         k += 1
         if k < end && (bs[k] == '+' || bs[k] == '-') {
             k += 1
@@ -333,52 +590,64 @@ priv fn scan_lua_num(bs: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
         }
         if ed == 0 { return .None }
     }
+    if version_has_int(version) && !is_float && !u_overflow {
+        if sign == .Negative {
+            if uacc <= 9223372036854775807u64 {
+                return .Some((.Int(-uacc.to_i64()), k))
+            }
+            if uacc == 9223372036854775808u64 {
+                return .Some((.Int(std.i64.MIN), k))
+            }
+        } else if uacc <= 9223372036854775807u64 {
+            return .Some((.Int(uacc.to_i64()), k))
+        }
+    }
     let parsed: Option<f64> = try { .Some(std.num.parse_f64_bytes(bs[start..k])?) } catch {
         std.Malformed { .. } => .None,
     }
     match parsed {
-        .Some(v) => .Some((v, k)),
+        .Some(v) => .Some((.Float(if sign == .Negative { -v } else { v }), k)),
         .None => .None,
     }
 }
 
-priv fn LexCursor.read_number(mut c: LexCursor, src: [u8]) -> f64 fails { LuaErr } {
-    let .Some((val, next_i)) = scan_lua_num(src, c.pos, src.len()) else {
+priv fn LexCursor.read_number(mut c: LexCursor, src: [u8]) -> LuaNum fails { LuaErr } {
+    let .Some((val, next_i)) = scan_lua_num(src, c.pos, src.len(), .Positive, c.version) else {
         fail c.err("malformed number")
     }
-    if next_i < src.len() && is_ident_cont(src[next_i]) {
+    if next_i < src.len() && (is_ident_cont(src[next_i]) || (src[next_i] == '.' && !(next_i + 1 < src.len() && src[next_i + 1] == '.'))) {
         fail c.err("malformed number")
     }
     c.pos = next_i
     val
 }
 
-priv fn single_char_token(b: u8) -> Option<TokKind> {
+priv fn single_char_token(b: u8, version: Version) -> Option<TokKind> {
     if b == '+' { .Some(.Plus) }
     else if b == '*' { .Some(.Star) }
-    else if b == '/' { .Some(.Slash) }
     else if b == '%' { .Some(.Percent) }
     else if b == '^' { .Some(.Caret) }
     else if b == '#' { .Some(.Hash) }
+    else if b == '&' && version_at_least(version, .V53) { .Some(.Amp) }
+    else if b == '|' && version_at_least(version, .V53) { .Some(.Pipe) }
     else if b == '(' { .Some(.LParen) }
     else if b == ')' { .Some(.RParen) }
     else if b == '{' { .Some(.LBrace) }
     else if b == '}' { .Some(.RBrace) }
     else if b == ']' { .Some(.RBracket) }
     else if b == ';' { .Some(.Semi) }
-    else if b == ':' { .Some(.Colon) }
     else if b == ',' { .Some(.Comma) }
     else { .None }
 }
 
-priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
+priv fn lex_all(src: [u8], mut budget: Budget, version: Version) -> Vec<Token> fails { LuaErr } {
     if src.len() > budget_remaining_mem(budget) {
         fail limit_err("script exceeded maximum memory limit")
     }
     budget_charge_steps(mut budget, src.len() / STEP_BYTES_STRIDE)?
     let out: Vec<Token> = []
     let n: u64 = src.len()
-    let c: LexCursor = LexCursor { pos: 0, line: 1, budget }
+    let c: LexCursor = LexCursor { pos: 0, line: 1, budget, version }
     // Skip Unix shebang on line 1.
     if n >= 2 && src[0] == '#' && src[1] == '!' {
         c.pos = 2
@@ -420,10 +689,26 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
                 let start_line: u32 = c.line
                 c.pos = next_i
                 let bs: Vec<u8> = c.read_long(src, level, .Str, start_line)?
-                let tok = Token { kind: .String, line: start_line, end_line: c.line, num: 0.0, bytes: move bs }
+                let tok = Token { kind: .String, line: start_line, end_line: c.line, int_val: 0, num: 0.0, bytes: move bs }
                 c.push_token(mut out, move tok)?
             } else {
                 c.push_token(mut out, Token.simple(.LBracket, c.line))?
+                c.pos += 1
+            }
+        } else if b == '/' {
+            if version_at_least(version, .V53) && c.pos + 1 < n && src[c.pos + 1] == '/' {
+                c.push_token(mut out, Token.simple(.SlashSlash, c.line))?
+                c.pos += 2
+            } else {
+                c.push_token(mut out, Token.simple(.Slash, c.line))?
+                c.pos += 1
+            }
+        } else if b == ':' {
+            if version_at_least(version, .V52) && c.pos + 1 < n && src[c.pos + 1] == ':' {
+                c.push_token(mut out, Token.simple(.ColonColon, c.line))?
+                c.pos += 2
+            } else {
+                c.push_token(mut out, Token.simple(.Colon, c.line))?
                 c.pos += 1
             }
         } else if b == '=' {
@@ -438,6 +723,9 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
             if c.pos + 1 < n && src[c.pos + 1] == '=' {
                 c.push_token(mut out, Token.simple(.LtEq, c.line))?
                 c.pos += 2
+            } else if version_at_least(version, .V53) && c.pos + 1 < n && src[c.pos + 1] == '<' {
+                c.push_token(mut out, Token.simple(.LtLt, c.line))?
+                c.pos += 2
             } else {
                 c.push_token(mut out, Token.simple(.Lt, c.line))?
                 c.pos += 1
@@ -445,6 +733,9 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
         } else if b == '>' {
             if c.pos + 1 < n && src[c.pos + 1] == '=' {
                 c.push_token(mut out, Token.simple(.GtEq, c.line))?
+                c.pos += 2
+            } else if version_at_least(version, .V53) && c.pos + 1 < n && src[c.pos + 1] == '>' {
+                c.push_token(mut out, Token.simple(.GtGt, c.line))?
                 c.pos += 2
             } else {
                 c.push_token(mut out, Token.simple(.Gt, c.line))?
@@ -454,13 +745,16 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
             if c.pos + 1 < n && src[c.pos + 1] == '=' {
                 c.push_token(mut out, Token.simple(.TildeEq, c.line))?
                 c.pos += 2
+            } else if version_at_least(version, .V53) {
+                c.push_token(mut out, Token.simple(.Tilde, c.line))?
+                c.pos += 1
             } else {
                 fail c.err("unexpected symbol near '~'")
             }
         } else if b == '"' || b == '\'' {
             let start_line: u32 = c.line
-            let bs: Vec<u8> = c.read_short_string(src, b)?
-            let tok = Token { kind: .String, line: start_line, end_line: c.line, num: 0.0, bytes: move bs }
+            let bs: Vec<u8> = read_short_string(mut c, src, b)?
+            let tok = Token { kind: .String, line: start_line, end_line: c.line, int_val: 0, num: 0.0, bytes: move bs }
             c.push_token(mut out, move tok)?
         } else if b == '.' {
             if c.pos + 1 < n && src[c.pos + 1] == '.' {
@@ -473,16 +767,24 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
                 }
             } else if c.pos + 1 < n && std.text.is_ascii_digit(src[c.pos + 1]) {
                 let start_line: u32 = c.line
-                let v: f64 = c.read_number(src)?
-                c.push_token(mut out, Token { kind: .Number, line: start_line, end_line: start_line, num: v, bytes: [] })?
+                let v: LuaNum = c.read_number(src)?
+                let tok = match v {
+                    .Int(i) => Token { kind: .Int, line: start_line, end_line: start_line, int_val: i, num: 0.0, bytes: [] },
+                    .Float(f) => Token { kind: .Float, line: start_line, end_line: start_line, int_val: 0, num: f, bytes: [] },
+                }
+                c.push_token(mut out, move tok)?
             } else {
                 c.push_token(mut out, Token.simple(.Dot, c.line))?
                 c.pos += 1
             }
         } else if std.text.is_ascii_digit(b) {
             let start_line: u32 = c.line
-            let v: f64 = c.read_number(src)?
-            c.push_token(mut out, Token { kind: .Number, line: start_line, end_line: start_line, num: v, bytes: [] })?
+            let v: LuaNum = c.read_number(src)?
+            let tok = match v {
+                .Int(i) => Token { kind: .Int, line: start_line, end_line: start_line, int_val: i, num: 0.0, bytes: [] },
+                .Float(f) => Token { kind: .Float, line: start_line, end_line: start_line, int_val: 0, num: f, bytes: [] },
+            }
+            c.push_token(mut out, move tok)?
         } else if is_ident_start(b) {
             let start: u64 = c.pos
             c.pos += 1
@@ -490,7 +792,7 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
                 c.pos += 1
             }
             let slice: [u8] = src[start..c.pos]
-            match keyword_of(slice) {
+            match keyword_of(slice, version) {
                 .Some(kw) => c.push_token(mut out, Token.simple(kw, c.line))?,
                 .None => {
                     let id_len: u64 = c.pos - start
@@ -498,11 +800,11 @@ priv fn lex_all(src: [u8], mut budget: Budget) -> Vec<Token> fails { LuaErr } {
                         fail limit_err("script exceeded maximum memory limit")
                     }
                     let bs: Vec<u8> = slice_bytes(src, start, c.pos)
-                    let tok = Token { kind: .Ident, line: c.line, end_line: c.line, num: 0.0, bytes: move bs }
+                    let tok = Token { kind: .Ident, line: c.line, end_line: c.line, int_val: 0, num: 0.0, bytes: move bs }
                     c.push_token(mut out, move tok)?
                 },
             }
-        } else if single_char_token(b) is .Some(kind) {
+        } else if single_char_token(b, version) is .Some(kind) {
             c.push_token(mut out, Token.simple(kind, c.line))?
             c.pos += 1
         } else {

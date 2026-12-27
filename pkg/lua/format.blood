@@ -1,13 +1,13 @@
-/// Lua 5.1 number parsing (`tonumber`), number formatting (`%.14g`), and `string.format`.
+/// Multi-version Lua (5.1–5.4) number parsing (`tonumber`), number formatting (`%.14g` in 5.1/5.2;
+/// `%.14g` + `.0` / decimal int in 5.3/5.4), and `string.format` (`%a`/`%A` 5.2+, `%p` 5.4, `%q`).
 namespace lua
 
 /// Maximum exact significant decimal digits of any finite IEEE-754 binary64 value.
 /// `2^-1074` (`5e-324`) has 751 exact significant digits and the widest finite values
 /// (such as `(2^52 + 1) * 2^-1074`) have 767; every digit past 768 is guaranteed to be zero.
 priv const MAX_SIGNIFICANT_DIGITS: u64 = 768
-priv const MAX_FORMAT_FLAGS: u64 = 5
-priv const MAX_FORMAT_WIDTH_DIGITS: u64 = 6
-priv const MAX_FORMAT_WIDTH: u64 = 100_000
+priv const MAX_FORMAT_SPEC_LEN: u64 = 32
+priv const MAX_FORMAT_WIDTH_DIGITS: u64 = 2
 
 @derive(Copy, Eq)
 priv enum HexCase {
@@ -34,11 +34,17 @@ priv enum FloatStyle {
     General
 }
 
+@derive(Copy, Eq)
+priv enum TrailingZeros {
+    Keep
+    Strip
+}
+
 @derive(Copy)
 priv struct FloatFmt {
-    pub upper: bool
-    pub alt: bool
-    pub strip_zeros: bool
+    pub hcase: HexCase
+    pub alt: AltForm
+    pub zeros: TrailingZeros
 }
 
 /// Trims ASCII whitespace via `std.bytes.trim_ascii` (space and bytes 9 through 13,
@@ -53,141 +59,70 @@ priv fn trim_signed(bytes: [u8]) -> Option<(bool, [u8])> {
     .Some((negative, trimmed[start..trimmed.len()]))
 }
 
-priv fn parse_lua_num(bs: [u8]) -> Option<f64> {
+priv fn parse_lua_num(bs: [u8], version: Version) -> Option<LuaNum> {
     let .Some((negative, rest)) = trim_signed(bs) else { return .None }
-    let .Some((value, next_index)) = scan_lua_num(rest, 0, rest.len()) else { return .None }
+    let sign: NumSign = if negative { .Negative } else { .Positive }
+    let .Some((value, next_index)) = scan_lua_num(rest, 0, rest.len(), sign, version) else { return .None }
     if next_index != rest.len() { return .None }
-    .Some(if negative { -value } else { value })
+    .Some(value)
 }
 
-/// Round a non-zero unsigned integer in `limb_count` little-endian `u32` limbs
-/// (`3..=32`, top limb non-zero, so `65..=1024` bits) to IEEE-754 binary64, ties to even.
-priv fn limbs_to_f64(limbs: [u32], limb_count: u64) -> f64 {
-    let top_index = limb_count - 1
-    let top_bits = 64 - limbs[top_index].to_u64().leading_zeros()
-    let bit_length = top_index * 32 + top_bits
-    let shift_bottom = bit_length - 53
-    let word_index = shift_bottom >> 5
-    let bit_offset = shift_bottom & 31
-    let low = limbs[word_index].to_u64()
-    let middle = limbs[word_index + 1].to_u64()
-    let combined = (low >> bit_offset) | (middle << (32 - bit_offset))
-    let significand = if bit_offset <= 11 {
-        combined & 0x001f_ffff_ffff_ffff
-    } else {
-        let high = limbs[word_index + 2].to_u64()
-        (combined | (high << (64 - bit_offset))) & 0x001f_ffff_ffff_ffff
-    }
-    let round_bit_index = shift_bottom - 1
-    let full_limbs = round_bit_index >> 5
-    let remainder_bits = round_bit_index & 31
-    let round = ((limbs[full_limbs].to_u64() >> remainder_bits) & 1) != 0
-    let sticky = false
-    let index: u64 = 0
-    while index < full_limbs {
-        if limbs[index] != 0 {
-            sticky = true
-            break
-        }
-        index += 1
-    }
-    if !sticky && remainder_bits != 0 {
-        let mask = (1u64 << remainder_bits) - 1
-        if (limbs[full_limbs].to_u64() & mask) != 0 {
-            sticky = true
-        }
-    }
-    let exponent = bit_length - 1
-    if round && (sticky || (significand & 1) != 0) {
-        significand += 1
-        if significand == (1u64 << 53) {
-            significand = significand >> 1
-            exponent += 1
-        }
-    }
-    if exponent >= 1024 {
-        return std.f64.INFINITY
-    }
-    std.f64.from_bits(((exponent + 1023) << 52) | (significand & 0x000f_ffff_ffff_ffff))
+@overflow(wrap)
+priv fn wrap_radix_step(acc: u64, radix: u64, digit: u64) -> u64 {
+    acc * radix + digit
 }
 
-/// Scan an unsigned integer in `base` (`2..=36`) from `bytes[start..end]` with a single
-/// IEEE-754 round-to-nearest-even conversion and no heap allocation.
-priv fn scan_radix_uint(bytes: [u8], start: u64, end: u64, base: u8) -> Option<(f64, u64)> {
+/// Parse an explicit-base integer (`tonumber(s, base)`, base `2..=36`).
+/// In Lua 5.1/5.2 returns `.Float(f64)` (accepting optional `+`/`-`); in Lua 5.3/5.4 accepts
+/// optional `+`/`-` and wraps modulo `2^64` into `.Int(i64)`.
+priv fn parse_radix_num(bs: [u8], base: u8, version: Version) -> Option<LuaNum> {
+    let .Some((negative, rest)) = trim_signed(bs) else { return .None }
+    if !version_has_int(version) {
+        let radix_f = base.to_f64()
+        let acc_f: f64 = 0.0
+        for i in 0..rest.len() {
+            let .Some(d) = digit_value(rest[i]) else { return .None }
+            if d >= base { return .None }
+            acc_f = acc_f * radix_f + d.to_f64()
+        }
+        return .Some(.Float(if negative { -acc_f } else { acc_f }))
+    }
     let radix = base.to_u64()
-    let index = start
-    let value: u64 = 0
-    let overflowed = false
-    let limbs: [u32; 32] = [0; 32]
-    let limb_count: u64 = 0
-    while index < end {
-        let .Some(raw_digit) = digit_value(bytes[index]) else { break }
-        if raw_digit >= base { break }
-        let digit = raw_digit.to_u64()
-        index += 1
-        if overflowed {
-            continue
-        }
-        if limb_count == 0 {
-            if value <= (std.u64.MAX - digit) / radix {
-                value = value * radix + digit
-                continue
-            }
-            limbs[0] = (value & 0xffff_ffff).to_u32()
-            limbs[1] = (value >> 32).to_u32()
-            limb_count = 2
-        }
-        let carry = digit
-        let limb_index: u64 = 0
-        while limb_index < limb_count {
-            let product = limbs[limb_index].to_u64() * radix + carry
-            limbs[limb_index] = (product & 0xffff_ffff).to_u32()
-            carry = product >> 32
-            limb_index += 1
-        }
-        if carry != 0 {
-            if limb_count == 32 {
-                overflowed = true
-            } else {
-                limbs[limb_count] = carry.to_u32()
-                limb_count += 1
-            }
-        }
+    let acc: u64 = 0
+    for i in 0..rest.len() {
+        let .Some(d) = digit_value(rest[i]) else { return .None }
+        if d >= base { return .None }
+        acc = wrap_radix_step(acc, radix, d.to_u64())
     }
-    if index == start {
-        return .None
-    }
-    if overflowed {
-        return .Some((std.f64.INFINITY, index))
-    }
-    if limb_count == 0 {
-        return .Some((value.to_f64(), index))
-    }
-    .Some((limbs_to_f64(limbs, limb_count), index))
+    .Some(.Int(if negative { int_neg(acc.to_i64()) } else { acc.to_i64() }))
 }
 
-priv fn parse_radix(bs: [u8], base: u8) -> Option<f64> {
-    let .Some((negative, rest)) = trim_signed(bs) else { return .None }
-    let start: u64 = 0
-    if base == 16 && rest.len() >= 2 && rest[0] == '0' && (rest[1] == 'x' || rest[1] == 'X') {
-        start = 2
-    }
-    let .Some((value, next_index)) = scan_radix_uint(rest, start, rest.len(), base) else {
-        return .None
-    }
-    if next_index != rest.len() { return .None }
-    .Some(if negative { -value } else { value })
-}
-
-priv fn value_to_num(mut vm: VmState, v: Val) -> Option<f64> fails { LuaErr } {
+priv fn value_to_lua_num(mut vm: VmState, v: Val) -> Option<LuaNum> fails { LuaErr } {
     match v {
-        .Num(x) => .Some(x),
+        .Int(i) => .Some(.Int(i)),
+        .Float(x) => .Some(.Float(x)),
         .Str(sid) => {
             let len: u64 = vm.strings[sid.to_u64()].len()
             budget_charge_byte_steps(mut vm.budget, len)?
-            parse_lua_num(vm.strings[sid.to_u64()])
+            parse_lua_num(vm.strings[sid.to_u64()], vm.version)
         },
         _ => .None,
+    }
+}
+
+priv fn value_to_num(mut vm: VmState, v: Val) -> Option<f64> fails { LuaErr } {
+    match value_to_lua_num(mut vm, v)? {
+        .Some(.Int(i)) => .Some(i.to_f64()),
+        .Some(.Float(x)) => .Some(x),
+        .None => .None,
+    }
+}
+
+priv fn value_to_int(mut vm: VmState, v: Val) -> Option<i64> fails { LuaErr } {
+    match value_to_lua_num(mut vm, v)? {
+        .Some(.Int(i)) => .Some(i),
+        .Some(.Float(x)) => float_to_exact_i64(x),
+        .None => .None,
     }
 }
 
@@ -397,8 +332,8 @@ priv fn render_fixed(ax: f64, prec: u64, form: AltForm) -> Vec<u8> {
 }
 
 priv fn render_sci_from(digs: [u8], exp: i64, sig: u64, f: FloatFmt) -> Vec<u8> {
-    let alt: bool = f.alt
-    let strip_zeros: bool = f.strip_zeros
+    let alt: bool = f.alt == .Alternate
+    let strip_zeros: bool = f.zeros == .Strip
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_byte(digs[0])
     let frac_end: u64 = digs.len()
@@ -421,7 +356,7 @@ priv fn render_sci_from(digs: [u8], exp: i64, sig: u64, f: FloatFmt) -> Vec<u8> 
             }
         }
     }
-    push_exponent(mut out, exp, if f.upper { .Upper } else { .Lower })
+    push_exponent(mut out, exp, f.hcase)
     out.into_vec()
 }
 
@@ -432,11 +367,11 @@ priv fn render_sci(ax: f64, prec: u64, f: FloatFmt) -> Vec<u8> {
 }
 
 priv fn render_general(ax: f64, prec_in: u64, f: FloatFmt) -> Vec<u8> {
-    let alt: bool = f.alt
+    let alt: bool = f.alt == .Alternate
     let prec: u64 = if prec_in == 0 { 1 } else { prec_in }
     let (digs, exp) = f64_digits(ax, prec)
     if exp < -4 || exp >= prec.to_i64() {
-        let sf: FloatFmt = FloatFmt { upper: f.upper, alt: f.alt, strip_zeros: true }
+        let sf: FloatFmt = FloatFmt { hcase: f.hcase, alt: f.alt, zeros: .Strip }
         return render_sci_from(digs, exp, prec, sf)
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -507,7 +442,7 @@ priv fn format_num_general(x: f64, int_limit: f64, prec: u64) -> Vec<u8> {
         std.text.push_u64(mut s, ax.to_u64())
         return std.bytes.of_str(s)
     }
-    let gf: FloatFmt = FloatFmt { upper: false, alt: false, strip_zeros: false }
+    let gf: FloatFmt = FloatFmt { hcase: .Lower, alt: .Plain, zeros: .Keep }
     let body: Vec<u8> = render_general(ax, prec, gf)
     if neg_bit {
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 1)
@@ -539,27 +474,166 @@ priv fn charge_float_steps(mut b: Budget, ax: f64, prec: u64, style: FloatStyle)
     budget_charge_steps(mut b, 1 + exponent_steps + extra_exponent_steps + digits / 4)?
 }
 
-/// Unmetered Lua 5.1 default number formatting (`%.14g`).
-priv fn format_num_lua_raw(x: f64) -> Vec<u8> {
-    format_num_general(x, 1e14, 14)
+/// Render a non-negative finite `f64` as a C99/Lua 5.4 hexadecimal float (without sign prefix).
+/// Example: `1.5` -> `0x1.8p+0`, `0.0` -> `0x0p+0`.
+priv fn render_hex_float(ax: f64, prec: Option<u64>, hcase: HexCase, alt: AltForm) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('0')
+    out.push_byte(if hcase == .Upper { 'X' } else { 'x' })
+    if ax == 0.0 {
+        out.push_byte('0')
+        let want_dot: bool = match prec {
+            .Some(p) => p > 0 || alt == .Alternate,
+            .None => alt == .Alternate,
+        }
+        if want_dot {
+            out.push_byte('.')
+            if prec is .Some(p) {
+                for _ in 0..p { out.push_byte('0') }
+            }
+        }
+        out.push_byte(if hcase == .Upper { 'P' } else { 'p' })
+        out.push_str("+0")
+        return out.into_vec()
+    }
+    let (m_raw, _, e2_floor) = unpack_f64(ax)
+    let bits = ax.to_bits()
+    let raw_exp = (bits >> 52) & 0x7ffu64
+    let m: u64 = if raw_exp == 0 {
+        // Normalize subnormal so leading bit is at bit 52.
+        let shift = m_raw.leading_zeros() - 11
+        m_raw << shift
+    } else {
+        m_raw
+    }
+    let lead: u64 = (m >> 52) & 1
+    let frac: u64 = m & ((1u64 << 52) - 1)
+    let exp: i64 = e2_floor
+    // Round 13 hex nibbles when explicit precision is below 13.
+    if prec is .Some(p) && p < 13 {
+        let drop_bits: u64 = (13 - p) * 4
+        let kept: u64 = frac >> drop_bits
+        let rem: u64 = frac & ((1u64 << drop_bits) - 1)
+        let half: u64 = 1u64 << (drop_bits - 1)
+        let round_up: bool = if rem > half {
+            true
+        } else if rem == half {
+            let lsb = if p == 0 { lead } else { kept & 1 }
+            lsb != 0
+        } else {
+            false
+        }
+        if round_up {
+            let next_kept = kept + 1
+            if p == 0 {
+                lead += 1
+                if lead >= 2 {
+                    lead = 1
+                    exp += 1
+                }
+                frac = 0
+            } else if next_kept >= (1u64 << (p * 4)) {
+                lead += 1
+                if lead >= 2 {
+                    lead = 1
+                    exp += 1
+                }
+                frac = 0
+            } else {
+                frac = next_kept << drop_bits
+            }
+        } else {
+            frac = kept << drop_bits
+        }
+    }
+    out.push_byte(if hcase == .Upper { std.enc.hex_digit_upper(lead) } else { std.enc.hex_digit_lower(lead) })
+    let nib_count: u64 = match prec {
+        .Some(p) => p,
+        .None => {
+            let c: u64 = 13
+            while c > 0 && ((frac >> ((13 - c) * 4)) & 0xf) == 0 {
+                c -= 1
+            }
+            c
+        },
+    }
+    if nib_count > 0 || alt == .Alternate {
+        out.push_byte('.')
+        let emit_n = if nib_count < 13 { nib_count } else { 13 }
+        for ni in 0..emit_n {
+            let nib = (frac >> ((12 - ni) * 4)) & 0xf
+            out.push_byte(if hcase == .Upper { std.enc.hex_digit_upper(nib) } else { std.enc.hex_digit_lower(nib) })
+        }
+        for _ in emit_n..nib_count {
+            out.push_byte('0')
+        }
+    }
+    out.push_byte(if hcase == .Upper { 'P' } else { 'p' })
+    if exp < 0 {
+        out.push_byte('-')
+        out.push_u64((-exp).to_u64())
+    } else {
+        out.push_byte('+')
+        out.push_u64(exp.to_u64())
+    }
+    out.into_vec()
 }
 
-/// Lua 5.1 default number formatting (`%.14g`), metered against `b`.
-priv fn format_num_lua(mut b: Budget, x: f64) -> Vec<u8> fails { LuaErr } {
+/// Exact decimal representation of a Lua 5.3/5.4 integer.
+priv fn format_int_lua(n: i64) -> Vec<u8> {
+    let s: str = ""
+    std.text.push_i64(mut s, n)
+    std.bytes.of_str(s)
+}
+
+/// Unmetered Lua 5.3/5.4 float formatting (`%.14g`, appending `.0` if output looks like an integer).
+priv fn format_float_lua_raw(x: f64) -> Vec<u8> {
+    let raw = format_num_general(x, 1e14, 14)
+    let looks_int = !raw.is_empty()
+    let start: u64 = if !raw.is_empty() && raw[0] == '-' { 1 } else { 0 }
+    if start >= raw.len() {
+        looks_int = false
+    } else {
+        for i in start..raw.len() {
+            if !std.text.is_ascii_digit(raw[i]) {
+                looks_int = false
+                break
+            }
+        }
+    }
+    if looks_int {
+        raw.push('.')
+        raw.push('0')
+    }
+    raw
+}
+
+/// Version-aware float formatting (`%.14g` in Lua 5.1/5.2; `%.14g` + `.0` in Lua 5.3/5.4),
+/// metered against `b`.
+priv fn format_float_for(mut b: Budget, x: f64, version: Version) -> Vec<u8> fails { LuaErr } {
     let ax: f64 = std.f64.abs(x)
     if std.f64.is_finite(ax) && ax < 1e14 && std.f64.trunc(ax) == ax {
         budget_charge_steps(mut b, 1)?
     } else {
         charge_float_steps(mut b, ax, 14, .General)?
     }
-    format_num_lua_raw(x)
+    if version_has_int(version) {
+        format_float_lua_raw(x)
+    } else {
+        format_num_general(x, 1e14, 14)
+    }
 }
 
 priv fn value_to_bytes_raw(vm: VmState, v: Val) -> Vec<u8> {
     match v {
         .Nil => std.bytes.of_str("nil"),
         .Bool(b) => std.bytes.of_str(if b { "true" } else { "false" }),
-        .Num(x) => format_num_lua_raw(x),
+        .Int(n) => format_int_lua(n),
+        .Float(x) => if version_has_int(vm.version) {
+            format_float_lua_raw(x)
+        } else {
+            format_num_general(x, 1e14, 14)
+        },
         .Str(sid) => vm.strings[sid.to_u64()].clone(),
         .Table(id) => {
             let s: str = "table: 0x"
@@ -676,17 +750,81 @@ priv fn write_quoted_str(mut vm: VmState, mut out: OutBuf, sid: u32) fails { Lua
             buf_charge(mut vm.budget, mut out, 2)?
             out.bytes.push_byte('\\')
             out.bytes.push_byte(b)
-        } else if b == '\r' {
-            buf_charge(mut vm.budget, mut out, 2)?
-            out.bytes.push_str("\\r")
-        } else if b == 0u8 {
-            buf_charge(mut vm.budget, mut out, 4)?
-            out.bytes.push_str("\\000")
+        } else if vm.version == .V51 && b == 0u8 {
+            buf_push_bytes(mut vm.budget, mut out, b"\\000")?
+        } else if vm.version == .V51 && b == '\r' {
+            buf_push_bytes(mut vm.budget, mut out, b"\\r")?
+        } else if b < 0x20u8 || b == 0x7fu8 {
+            let next_is_digit = i + 1 < n && std.text.is_ascii_digit(vm.strings[sid.to_u64()][i + 1])
+            if next_is_digit {
+                buf_charge(mut vm.budget, mut out, 4)?
+                out.bytes.push_byte('\\')
+                out.bytes.push_byte('0' + (b / 100))
+                out.bytes.push_byte('0' + ((b / 10) % 10))
+                out.bytes.push_byte('0' + (b % 10))
+            } else {
+                let s: str = "\\"
+                std.text.push_u64(mut s, b.to_u64())
+                buf_push_bytes(mut vm.budget, mut out, s)?
+            }
         } else {
             buf_push_byte(mut vm.budget, mut out, b)?
         }
     }
     buf_push_byte(mut vm.budget, mut out, '"')?
+}
+
+priv fn need_format_int(mut vm: VmState, args: [Val], idx: u64) -> i64 fails { LuaErr } {
+    if idx >= args.len() {
+        fail runtime_err("bad argument to 'format' (no value)")
+    }
+    match value_to_lua_num(mut vm, args[idx])? {
+        .Some(.Int(i)) => i,
+        .Some(.Float(x)) => if version_has_int(vm.version) {
+            match float_to_exact_i64(x) {
+                .Some(i) => i,
+                .None => fail runtime_err("bad argument to 'format' (number has no integer representation)"),
+            }
+        } else if vm.version == .V52 {
+            if !std.f64.is_finite(x) || x < -9223372036854775808.0 || x >= 9223372036854775808.0 {
+                fail runtime_err("bad argument to 'format' (not a number in proper range)")
+            }
+            std.f64.trunc(x).to_i64()
+        } else {
+            if !std.f64.is_finite(x) {
+                0
+            } else if x >= 9223372036854775808.0 {
+                if x >= 18446744073709551616.0 {
+                    -1i64
+                } else {
+                    std.f64.trunc(x).to_u64().to_i64()
+                }
+            } else if x <= -9223372036854775808.0 {
+                std.i64.MIN
+            } else {
+                std.f64.trunc(x).to_i64()
+            }
+        },
+        .None => fail runtime_err("bad argument to 'format' (number expected)"),
+    }
+}
+
+priv fn need_format_uint(mut vm: VmState, args: [Val], idx: u64) -> u64 fails { LuaErr } {
+    if vm.version == .V52 {
+        if idx >= args.len() {
+            fail runtime_err("bad argument to 'format' (no value)")
+        }
+        let x: f64 = match value_to_lua_num(mut vm, args[idx])? {
+            .Some(.Float(f)) => f,
+            .Some(.Int(i)) => i.to_f64(),
+            .None => fail runtime_err("bad argument to 'format' (number expected)"),
+        }
+        if !std.f64.is_finite(x) || x < 0.0 || x >= 18446744073709551616.0 {
+            fail runtime_err("bad argument to 'format' (not a non-negative number in proper range)")
+        }
+        return std.f64.trunc(x).to_u64()
+    }
+    need_format_int(mut vm, args, idx)?.to_u64()
 }
 
 priv fn need_format_num(mut vm: VmState, args: [Val], idx: u64) -> f64 fails { LuaErr } {
@@ -704,23 +842,22 @@ priv fn scan_format_uint(
     fmt_id: u32,
     mut i: u64,
     n: u64,
-    init_digits: u64,
-) -> u64 fails { LuaErr } {
+    spec_start: u64,
+) -> (u64, u64) fails { LuaErr } {
     let val: u64 = 0
-    let digits: u64 = init_digits
+    let digits: u64 = 0
     while i < n && std.text.is_ascii_digit(vm.strings[fmt_id.to_u64()][i]) {
         budget_charge_steps(mut vm.budget, 1)?
         digits += 1
-        if digits > MAX_FORMAT_WIDTH_DIGITS {
-            fail runtime_err("invalid format (width or precision too long)")
+        if i - spec_start >= MAX_FORMAT_SPEC_LEN {
+            fail runtime_err("invalid format (too long)")
         }
-        val = val * 10 + (vm.strings[fmt_id.to_u64()][i] - '0').to_u64()
-        if val > MAX_FORMAT_WIDTH {
-            fail runtime_err("invalid format (width or precision too long)")
+        if digits <= 2 {
+            val = val * 10 + (vm.strings[fmt_id.to_u64()][i] - '0').to_u64()
         }
         i += 1
     }
-    val
+    (val, digits)
 }
 
 priv fn format_string(
@@ -748,47 +885,59 @@ priv fn format_string(
                     buf_push_byte(mut vm.budget, mut out, '%')?
                     i += 1
                 } else {
+                    let spec_start: u64 = i
                     let left: bool = false
                     let plus: bool = false
                     let space: bool = false
                     let alt: bool = false
                     let zero: bool = false
                     let flag_count: u64 = 0
-                    let zero_flags: u64 = 0
                     while i < n {
                         let c: u8 = vm.strings[fmt_id.to_u64()][i]
                         if c == '-' || c == '+' || c == ' ' || c == '#' || c == '0' {
                             budget_charge_steps(mut vm.budget, 1)?
                             flag_count += 1
-                            if flag_count > MAX_FORMAT_FLAGS {
+                            if !version_at_least(vm.version, .V54) && flag_count > 5 {
                                 fail runtime_err("invalid format (repeated flags)")
+                            }
+                            if i - spec_start >= MAX_FORMAT_SPEC_LEN {
+                                fail runtime_err("invalid format (too long)")
                             }
                             if c == '-' { left = true }
                             else if c == '+' { plus = true }
                             else if c == ' ' { space = true }
                             else if c == '#' { alt = true }
-                            else {
-                                zero = true
-                                zero_flags += 1
-                            }
+                            else { zero = true }
                             i += 1
                         } else {
                             break
                         }
                     }
-                    let width: u64 = scan_format_uint(mut vm, fmt_id, mut i, n, zero_flags)?
+                    let (width, w_digits) = scan_format_uint(mut vm, fmt_id, mut i, n, spec_start)?
                     let has_prec: bool = false
                     let prec: u64 = 0
+                    let p_digits: u64 = 0
                     if i < n && vm.strings[fmt_id.to_u64()][i] == '.' {
                         has_prec = true
                         i += 1
-                        prec = scan_format_uint(mut vm, fmt_id, mut i, n, 0)?
+                        if i - spec_start >= MAX_FORMAT_SPEC_LEN {
+                            fail runtime_err("invalid format (too long)")
+                        }
+                        let (pv, pd) = scan_format_uint(mut vm, fmt_id, mut i, n, spec_start)?
+                        prec = pv
+                        p_digits = pd
                     }
                     if i >= n {
                         fail runtime_err("invalid conversion in 'format'")
                     }
                     let spec: u8 = vm.strings[fmt_id.to_u64()][i]
                     i += 1
+                    if w_digits > MAX_FORMAT_WIDTH_DIGITS || p_digits > MAX_FORMAT_WIDTH_DIGITS {
+                        if !version_at_least(vm.version, .V54) {
+                            fail runtime_err("invalid format (width or precision too long)")
+                        }
+                        fail runtime_err("invalid conversion in 'format'")
+                    }
                     let int_align: PadAlign = if left {
                         .Left
                     } else if zero && !has_prec {
@@ -797,10 +946,13 @@ priv fn format_string(
                         .RightSpace
                     }
                     let str_align: PadAlign = if left { .Left } else { .RightSpace }
+                    let has_mods: bool = left || plus || space || alt || zero || width > 0 || has_prec
                     if spec == 'd' || spec == 'i' {
-                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        if alt {
+                            fail runtime_err("invalid conversion in 'format'")
+                        }
+                        let iv: i64 = need_format_int(mut vm, args, arg_i)?
                         arg_i += 1
-                        let iv: i64 = f64_to_i64(x)
                         let neg: bool = iv < 0
                         let mag: u64 = iv.unsigned_abs()
                         let pfx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -816,13 +968,11 @@ priv fn format_string(
                         let extra_z: u64 = if has_prec && prec > dlen { prec - dlen } else { 0 }
                         write_padded_int(mut vm, mut out, pfx, digits, extra_z, width, int_align)?
                     } else if spec == 'u' || spec == 'o' || spec == 'x' || spec == 'X' {
-                        let x: f64 = need_format_num(mut vm, args, arg_i)?
-                        arg_i += 1
-                        let uv: u64 = if x >= 0.0 && x < 18446744073709551616.0 {
-                            std.f64.trunc(x).to_u64()
-                        } else {
-                            f64_to_i64(x).to_u64()
+                        if plus || space || (spec == 'u' && alt) {
+                            fail runtime_err("invalid conversion in 'format'")
                         }
+                        let uv: u64 = need_format_uint(mut vm, args, arg_i)?
+                        arg_i += 1
                         let base: u64 = if spec == 'u' { 10 } else if spec == 'o' { 8 } else { 16 }
                         let letter: HexCase = if spec == 'X' { .Upper } else { .Lower }
                         let digits: Vec<u8> = if has_prec && prec == 0 && uv == 0 {
@@ -845,12 +995,52 @@ priv fn format_string(
                             extra_z -= 1
                         }
                         write_padded_int(mut vm, mut out, pfx, digits, extra_z, width, int_align)?
-                    } else if spec == 'f' || spec == 'F' || spec == 'e' || spec == 'E'
+                    } else if (spec == 'a' || spec == 'A') && version_at_least(vm.version, .V52) {
+                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        arg_i += 1
+                        let upper: bool = spec == 'A'
+                        let neg_bit: bool = (x.to_bits() >> 63) != 0
+                        let pfx: std.bytes.Bytes = std.bytes.Bytes.new()
+                        if !std.f64.is_nan(x) {
+                            if neg_bit { pfx.push_byte('-') }
+                            else if plus { pfx.push_byte('+') }
+                            else if space { pfx.push_byte(' ') }
+                        }
+                        if std.f64.is_nan(x) {
+                            let tag: [u8] = std.bytes.of_str(if upper { "NAN" } else { "nan" })
+                            write_padded(mut vm, mut out, pfx, tag, width, str_align)?
+                        } else if std.f64.is_infinite(x) {
+                            let tag: [u8] = std.bytes.of_str(if upper { "INF" } else { "inf" })
+                            write_padded(mut vm, mut out, pfx, tag, width, str_align)?
+                        } else {
+                            let ax: f64 = std.f64.abs(x)
+                            let p: u64 = if has_prec { prec } else { 0 }
+                            budget_charge_steps(mut vm.budget, 1 + p / STEP_BYTES_STRIDE)?
+                            let tmp_bytes = std.u64.saturating_add(p, 64)
+                            budget_charge_mem(mut vm.budget, tmp_bytes)?
+                            let wres: Result<(), LuaErr> = try {
+                                let hex_prec: Option<u64> = if has_prec { .Some(prec) } else { .None }
+                                let hcase: HexCase = if upper { .Upper } else { .Lower }
+                                let h_alt: AltForm = if alt { .Alternate } else { .Plain }
+                                let body = render_hex_float(ax, hex_prec, hcase, h_alt)
+                                if !left && zero {
+                                    // Zero-pad after the `0x` / `0X` prefix (matching C99 `%010a`).
+                                    pfx.push_bytes(body[0..2])
+                                    write_padded(mut vm, mut out, pfx, body[2..body.len()], width, .RightZero)?
+                                } else {
+                                    let flt_align: PadAlign = if left { .Left } else { .RightSpace }
+                                    write_padded(mut vm, mut out, pfx, body, width, flt_align)?
+                                }
+                            }
+                            budget_release_mem(mut vm.budget, tmp_bytes)
+                            wres?
+                        }
+                    } else if spec == 'f' || spec == 'e' || spec == 'E'
                         || spec == 'g' || spec == 'G'
                     {
                         let x: f64 = need_format_num(mut vm, args, arg_i)?
                         arg_i += 1
-                        let upper: bool = spec == 'F' || spec == 'E' || spec == 'G'
+                        let upper: bool = spec == 'E' || spec == 'G'
                         let neg_bit: bool = (x.to_bits() >> 63) != 0
                         let pfx: std.bytes.Bytes = std.bytes.Bytes.new()
                         if !std.f64.is_nan(x) {
@@ -867,14 +1057,15 @@ priv fn format_string(
                         } else {
                             let ax: f64 = std.f64.abs(x)
                             let p: u64 = if has_prec { prec } else { 6 }
-                            let style: FloatStyle = if spec == 'f' || spec == 'F' { .Fixed } else { .General }
+                            let style: FloatStyle = if spec == 'f' { .Fixed } else { .General }
                             charge_float_steps(mut vm.budget, ax, p, style)?
                             let tmp_bytes = std.u64.saturating_add(p, 320)
                             budget_charge_mem(mut vm.budget, tmp_bytes)?
                             let wres: Result<(), LuaErr> = try {
-                                let ff: FloatFmt = FloatFmt { upper, alt, strip_zeros: false }
+                                let hcase: HexCase = if upper { .Upper } else { .Lower }
+                                let form: AltForm = if alt { .Alternate } else { .Plain }
+                                let ff: FloatFmt = FloatFmt { hcase, alt: form, zeros: .Keep }
                                 let body: Vec<u8> = if style is .Fixed {
-                                    let form: AltForm = if alt { .Alternate } else { .Plain }
                                     render_fixed(ax, p, form)
                                 } else if spec == 'e' || spec == 'E' {
                                     render_sci(ax, p, ff)
@@ -894,12 +1085,54 @@ priv fn format_string(
                             wres?
                         }
                     } else if spec == 'c' {
-                        let x: f64 = need_format_num(mut vm, args, arg_i)?
+                        if plus || space || alt || zero || has_prec {
+                            fail runtime_err("invalid conversion in 'format'")
+                        }
+                        let iv: i64 = need_format_int(mut vm, args, arg_i)?
                         arg_i += 1
                         let empty: Vec<u8> = []
-                        let body: Vec<u8> = [f64_to_u32_bit(x).to_u8()]
+                        let body: Vec<u8> = [(iv.to_u64() & 0xff).to_u8()]
                         write_padded(mut vm, mut out, empty, body, width, str_align)?
+                    } else if spec == 'p' && version_at_least(vm.version, .V54) {
+                        if plus || space || alt || zero || has_prec {
+                            fail runtime_err("invalid conversion in 'format'")
+                        }
+                        if arg_i >= args.len() {
+                            fail runtime_err("bad argument to 'format' (no value)")
+                        }
+                        let v: Val = args[arg_i]
+                        arg_i += 1
+                        let body_str: str = match v {
+                            .Table(id) => {
+                                let s: str = "0x"
+                                std.text.push_hex_u64(mut s, (1u64 << 32) | id.to_u64(), 1)
+                                s
+                            },
+                            .Closure(id) => {
+                                let s: str = "0x"
+                                std.text.push_hex_u64(mut s, (2u64 << 32) | id.to_u64(), 1)
+                                s
+                            },
+                            .Str(id) => {
+                                let s: str = "0x"
+                                std.text.push_hex_u64(mut s, (3u64 << 32) | id.to_u64(), 1)
+                                s
+                            },
+                            .Native(nv) => {
+                                let s: str = "0x"
+                                let (m, leaf) = native_info(nv)
+                                let tag = (4u64 << 32) | ((default_hash_key().hash13(leaf) & 0xffff_ffff) ^ (module_tag(m) << 24))
+                                std.text.push_hex_u64(mut s, tag, 1)
+                                s
+                            },
+                            .Nil | .Bool | .Int | .Float => "(null)",
+                        }
+                        let empty: Vec<u8> = []
+                        write_padded(mut vm, mut out, empty, std.bytes.of_str(body_str), width, str_align)?
                     } else if spec == 's' {
+                        if plus || space || alt || zero {
+                            fail runtime_err("invalid conversion in 'format'")
+                        }
                         if arg_i >= args.len() {
                             fail runtime_err("bad argument to 'format' (no value)")
                         }
@@ -907,21 +1140,76 @@ priv fn format_string(
                         arg_i += 1
                         let sid: u32 = lua_tostring(mut vm, v)?
                         let slen: u64 = vm.strings[sid.to_u64()].len()
+                        if has_mods {
+                            budget_charge_byte_steps(mut vm.budget, slen)?
+                            for bi in 0..slen {
+                                if vm.strings[sid.to_u64()][bi] == 0u8 {
+                                    fail runtime_err("bad argument to 'format' (string contains zeros)")
+                                }
+                            }
+                        }
                         let take_len: u64 = if has_prec && prec < slen { prec } else { slen }
                         write_padded_str(mut vm, mut out, sid, take_len, width, str_align)?
                     } else if spec == 'q' {
+                        if has_mods {
+                            fail runtime_err("specifier '%q' cannot have modifiers")
+                        }
                         if arg_i >= args.len() {
                             fail runtime_err("bad argument to 'format' (no value)")
                         }
-                        let sid: u32 = match args[arg_i] {
-                            .Str(s) => s,
-                            .Num(x) => intern_vec(mut vm, format_num_lua(mut vm.budget, x)?)?,
-                            _ => fail runtime_err("bad argument to 'format' (string expected)"),
-                        }
+                        let qv: Val = args[arg_i]
                         arg_i += 1
-                        write_quoted_str(mut vm, mut out, sid)?
+                        if !version_at_least(vm.version, .V53) {
+                            let sid: u32 = match qv {
+                                .Str(s) => s,
+                                .Float(x) => intern_vec(mut vm, format_float_for(mut vm.budget, x, vm.version)?)?,
+                                .Int(n) => intern_vec(mut vm, format_int_lua(n))?,
+                                .Nil | .Bool(_) | .Table(_) | .Closure(_) | .Native(_) => {
+                                    fail runtime_err("bad argument to 'format' (string expected)")
+                                },
+                            }
+                            write_quoted_str(mut vm, mut out, sid)?
+                        } else {
+                            match qv {
+                                .Nil => buf_push_bytes(mut vm.budget, mut out, b"nil")?,
+                                .Bool(b) => buf_push_bytes(mut vm.budget, mut out, if b { "true" } else { "false" })?,
+                                .Int(iv) => {
+                                    if iv == std.i64.MIN {
+                                        buf_push_bytes(mut vm.budget, mut out, b"0x8000000000000000")?
+                                    } else {
+                                        let nb = format_int_lua(iv)
+                                        buf_push_bytes(mut vm.budget, mut out, nb)?
+                                    }
+                                },
+                                .Float(x) => {
+                                    if std.f64.is_nan(x) {
+                                        buf_push_bytes(mut vm.budget, mut out, b"(0/0)")?
+                                    } else if std.f64.is_infinite(x) {
+                                        if (x.to_bits() >> 63) != 0 {
+                                            buf_push_bytes(mut vm.budget, mut out, b"-1e9999")?
+                                        } else {
+                                            buf_push_bytes(mut vm.budget, mut out, b"1e9999")?
+                                        }
+                                    } else {
+                                        if (x.to_bits() >> 63) != 0 {
+                                            buf_push_byte(mut vm.budget, mut out, '-')?
+                                        }
+                                        let hex = render_hex_float(std.f64.abs(x), .None, .Lower, .Plain)
+                                        buf_push_bytes(mut vm.budget, mut out, hex)?
+                                    }
+                                },
+                                .Str(s) => write_quoted_str(mut vm, mut out, s)?,
+                                .Table | .Closure | .Native => {
+                                    fail runtime_err("bad argument to 'format' (value has no literal form)")
+                                },
+                            }
+                        }
                     } else {
-                        fail runtime_err("invalid option to 'format'")
+                        let ch = bytes_to_str([spec])
+                        if !version_at_least(vm.version, .V54) {
+                            fail runtime_err("invalid option '%$ch' to 'format'")
+                        }
+                        fail runtime_err("invalid conversion '%$ch' to 'format'")
                     }
                 }
             }

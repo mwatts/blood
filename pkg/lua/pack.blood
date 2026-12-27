@@ -1,0 +1,550 @@
+/// Lua 5.3/5.4 binary packing (`string.pack`, `string.unpack`, `string.packsize`).
+namespace lua
+
+priv const MAX_PACK_INT_SIZE: u64 = 16
+priv const MAX_PACK_ALIGN: u64 = 16
+priv const MAX_PACK_RESULTS: u64 = 8000
+
+@derive(Copy, Eq)
+priv enum PackEndian {
+    Little
+    Big
+}
+
+@derive(Copy, Eq)
+priv enum IntSign {
+    Signed
+    Unsigned
+}
+
+@derive(Copy, Eq)
+priv enum PackOpt {
+    SignedInt(u64)
+    UnsignedInt(u64)
+    Float32
+    Float64
+    FixedStr(u64)
+    ZeroStr
+    LenStr(u64)
+    PadByte
+    PadAlign(u64)
+    Noop
+}
+
+@derive(Copy)
+priv struct PackHeader {
+    pub endian: PackEndian
+    pub max_align: u64
+}
+
+/// Native pack header for Blood's supported little-endian targets (`x86_64`, `aarch64`, `wasm32`).
+priv fn PackHeader.native() -> PackHeader {
+    PackHeader { endian: .Little, max_align: 1 }
+}
+
+priv const MAX_PACK_SIZE: u64 = 0x7fff_ffffu64
+
+priv fn parse_pack_uint(fmt: [u8], mut pos: u64, default_v: u64) -> u64 {
+    if pos >= fmt.len() || !std.text.is_ascii_digit(fmt[pos]) {
+        return default_v
+    }
+    let val: u64 = 0
+    while pos < fmt.len() && std.text.is_ascii_digit(fmt[pos]) {
+        let d = (fmt[pos] - '0').to_u64()
+        if val > (MAX_PACK_SIZE - d) / 10 {
+            break
+        }
+        val = val * 10 + d
+        pos += 1
+    }
+    val
+}
+
+priv fn parse_pack_int_size(fmt: [u8], mut pos: u64, default_v: u64) -> u64 fails { LuaErr } {
+    let sz = parse_pack_uint(fmt, mut pos, default_v)
+    if sz < 1 || sz > MAX_PACK_INT_SIZE {
+        fail runtime_err("integral size ($sz) out of limits [1,$MAX_PACK_INT_SIZE]")
+    }
+    sz
+}
+
+priv fn is_power_of_two(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+priv fn align_pad(offset: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return 0
+    }
+    let rem = offset & (align - 1)
+    if rem == 0 { 0 } else { align - rem }
+}
+
+priv fn effective_align(natural: u64, max_align: u64) -> u64 fails { LuaErr } {
+    if natural == 0 { return 1 }
+    let a = if natural > max_align { max_align } else { natural }
+    if !is_power_of_two(a) {
+        fail runtime_err("format asks for alignment not power of 2")
+    }
+    a
+}
+
+/// Parse the next option from `fmt` at `pos`, returning `(opt, natural_align)`.
+priv fn next_pack_opt(
+    fmt: [u8],
+    mut pos: u64,
+    mut hdr: PackHeader,
+) -> (PackOpt, u64) fails { LuaErr } {
+    let c = fmt[pos]
+    pos += 1
+    if c == ' ' {
+        return (.Noop, 1)
+    }
+    if c == '<' {
+        hdr.endian = .Little
+        return (.Noop, 1)
+    }
+    if c == '>' {
+        hdr.endian = .Big
+        return (.Noop, 1)
+    }
+    if c == '=' {
+        hdr.endian = PackHeader.native().endian
+        return (.Noop, 1)
+    }
+    if c == '!' {
+        let a = parse_pack_int_size(fmt, mut pos, 8)?
+        if !is_power_of_two(a) {
+            fail runtime_err("alignment ($a) is not a power of 2")
+        }
+        hdr.max_align = a
+        return (.Noop, 1)
+    }
+    if c == 'b' { return (.SignedInt(1), 1) }
+    if c == 'B' { return (.UnsignedInt(1), 1) }
+    if c == 'h' { return (.SignedInt(2), 2) }
+    if c == 'H' { return (.UnsignedInt(2), 2) }
+    if c == 'l' || c == 'j' { return (.SignedInt(8), 8) }
+    if c == 'L' || c == 'J' || c == 'T' { return (.UnsignedInt(8), 8) }
+    if c == 'i' {
+        let sz = parse_pack_int_size(fmt, mut pos, 4)?
+        return (.SignedInt(sz), sz)
+    }
+    if c == 'I' {
+        let sz = parse_pack_int_size(fmt, mut pos, 4)?
+        return (.UnsignedInt(sz), sz)
+    }
+    if c == 'f' { return (.Float32, 4) }
+    if c == 'd' || c == 'n' { return (.Float64, 8) }
+    if c == 'c' {
+        if pos >= fmt.len() || !std.text.is_ascii_digit(fmt[pos]) {
+            fail runtime_err("missing size for format option 'c'")
+        }
+        let sz = parse_pack_uint(fmt, mut pos, 0)
+        return (.FixedStr(sz), 1)
+    }
+    if c == 'z' { return (.ZeroStr, 1) }
+    if c == 's' {
+        let sz = parse_pack_int_size(fmt, mut pos, 8)?
+        return (.LenStr(sz), sz)
+    }
+    if c == 'x' { return (.PadByte, 1) }
+    if c == 'X' {
+        if pos >= fmt.len() {
+            fail runtime_err("invalid next option for option 'X'")
+        }
+        let sub_hdr = hdr
+        let (sub_opt, sub_align) = next_pack_opt(fmt, mut pos, mut sub_hdr)?
+        match sub_opt {
+            .Noop | .PadAlign(_) | .FixedStr(_) | .ZeroStr => {
+                fail runtime_err("invalid next option for option 'X'")
+            },
+            .SignedInt(_) | .UnsignedInt(_) | .Float32 | .Float64 | .LenStr(_) | .PadByte => {
+                return (.PadAlign(effective_align(sub_align, hdr.max_align)?), 1)
+            },
+        }
+    }
+    let ch = bytes_to_str([c])
+    fail runtime_err("invalid format option '$ch'")
+}
+
+priv fn pack_int_bytes(
+    mut b: Budget,
+    mut out: OutBuf,
+    val: u64,
+    size: u64,
+    sign: IntSign,
+    endian: PackEndian,
+) fails { LuaErr } {
+    let sign_ext: u8 = if sign == .Signed && (val.to_i64() < 0) { 0xffu8 } else { 0u8 }
+    let copy_len = if size < 8 { size } else { 8 }
+    buf_charge(mut b, mut out, size)?
+    budget_charge_byte_steps(mut b, size)?
+    match endian {
+        .Little => {
+            for i in 0..copy_len {
+                out.bytes.push_byte(((val >> (i * 8)) & 0xff).to_u8())
+            }
+            for _ in copy_len..size {
+                out.bytes.push_byte(sign_ext)
+            }
+        },
+        .Big => {
+            for _ in copy_len..size {
+                out.bytes.push_byte(sign_ext)
+            }
+            let i = copy_len
+            while i > 0 {
+                i -= 1
+                out.bytes.push_byte(((val >> (i * 8)) & 0xff).to_u8())
+            }
+        },
+    }
+}
+
+priv fn check_signed_range(v: i64, size: u64) fails { LuaErr } {
+    if size >= 8 {
+        return
+    }
+    let bits = size * 8
+    let limit: i64 = (1u64 << (bits - 1)).to_i64()
+    if v < -limit || v >= limit {
+        fail runtime_err("integer overflow in 'pack'")
+    }
+}
+
+priv fn check_unsigned_range(v: u64, size: u64) fails { LuaErr } {
+    if size >= 8 {
+        return
+    }
+    let limit: u64 = 1u64 << (size * 8)
+    if v >= limit {
+        fail runtime_err("unsigned overflow in 'pack'")
+    }
+}
+
+priv fn unpack_int_bytes(
+    bs: [u8],
+    pos: u64,
+    size: u64,
+    sign: IntSign,
+    endian: PackEndian,
+) -> i64 fails { LuaErr } {
+    let res: u64 = 0
+    let is_neg = false
+    match endian {
+        .Little => {
+            let top = bs[pos + size - 1]
+            is_neg = sign == .Signed && (top & 0x80u8) != 0
+            let check_fill: u8 = if is_neg { 0xffu8 } else { 0u8 }
+            if size > 8 {
+                for i in 8..size {
+                    if bs[pos + i] != check_fill {
+                        fail runtime_err("$size-byte integer does not fit into Lua Integer")
+                    }
+                }
+            }
+            let n = if size < 8 { size } else { 8 }
+            let i = n
+            while i > 0 {
+                i -= 1
+                res = (res << 8) | bs[pos + i].to_u64()
+            }
+            if is_neg && size < 8 {
+                let mask: u64 = (1u64 << (size * 8)) - 1
+                res = res | (mask ^ std.u64.MAX)
+            }
+        },
+        .Big => {
+            let top = bs[pos]
+            is_neg = sign == .Signed && (top & 0x80u8) != 0
+            let check_fill: u8 = if is_neg { 0xffu8 } else { 0u8 }
+            if size > 8 {
+                let extra = size - 8
+                for i in 0..extra {
+                    if bs[pos + i] != check_fill {
+                        fail runtime_err("$size-byte integer does not fit into Lua Integer")
+                    }
+                }
+            }
+            let start = if size > 8 { pos + (size - 8) } else { pos }
+            let n = if size < 8 { size } else { 8 }
+            for i in 0..n {
+                res = (res << 8) | bs[start + i].to_u64()
+            }
+            if is_neg && size < 8 {
+                let mask: u64 = (1u64 << (size * 8)) - 1
+                res = res | (mask ^ std.u64.MAX)
+            }
+        },
+    }
+    if size > 8 && sign == .Signed && (res.to_i64() < 0) != is_neg {
+        fail runtime_err("$size-byte integer does not fit into Lua Integer")
+    }
+    res.to_i64()
+}
+
+priv fn call_str_pack(mut vm: VmState, move args: Vec<Val>) -> Vec<Val> fails { LuaErr } {
+    let fmt_id = need_str(mut vm, args, 0, "pack")?
+    let fmt_len = vm.strings[fmt_id.to_u64()].len()
+    let hdr = PackHeader.native()
+    let out = buf_new()
+    let pos: u64 = 0
+    let arg_i: u64 = 1
+    let res: Result<(), LuaErr> = try {
+        while pos < fmt_len {
+            budget_charge_steps(mut vm.budget, 1)?
+            let (opt, nat_align) = next_pack_opt(vm.strings[fmt_id.to_u64()], mut pos, mut hdr)?
+            let eff_align = effective_align(nat_align, hdr.max_align)?
+            let pad = align_pad(out.bytes.len(), eff_align)
+            if pad > 0 {
+                buf_push_repeat(mut vm.budget, mut out, 0u8, pad)?
+            }
+            match opt {
+                .Noop => (),
+                .PadByte => buf_push_byte(mut vm.budget, mut out, 0u8)?,
+                .PadAlign(a) => {
+                    let ap = align_pad(out.bytes.len(), a)
+                    if ap > 0 {
+                        buf_push_repeat(mut vm.budget, mut out, 0u8, ap)?
+                    }
+                },
+                .SignedInt(sz) => {
+                    let v = need_int(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    check_signed_range(v, sz)?
+                    pack_int_bytes(mut vm.budget, mut out, v.to_u64(), sz, .Signed, hdr.endian)?
+                },
+                .UnsignedInt(sz) => {
+                    let v = need_int(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    check_unsigned_range(v.to_u64(), sz)?
+                    pack_int_bytes(mut vm.budget, mut out, v.to_u64(), sz, .Unsigned, hdr.endian)?
+                },
+                .Float32 => {
+                    let x = need_num(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    let bits: u64 = x.to_f32().to_bits().to_u64()
+                    pack_int_bytes(mut vm.budget, mut out, bits, 4, .Unsigned, hdr.endian)?
+                },
+                .Float64 => {
+                    let x = need_num(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    let bits: u64 = x.to_bits()
+                    pack_int_bytes(mut vm.budget, mut out, bits, 8, .Unsigned, hdr.endian)?
+                },
+                .FixedStr(sz) => {
+                    let sid = need_str(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    let slen = vm.strings[sid.to_u64()].len()
+                    if slen > sz {
+                        fail runtime_err("string longer than given size")
+                    }
+                    buf_charge(mut vm.budget, mut out, sz)?
+                    budget_charge_byte_steps(mut vm.budget, sz)?
+                    out.bytes.push_bytes(vm.strings[sid.to_u64()])
+                    for _ in slen..sz {
+                        out.bytes.push_byte(0u8)
+                    }
+                },
+                .ZeroStr => {
+                    let sid = need_str(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    let slen = vm.strings[sid.to_u64()].len()
+                    budget_charge_byte_steps(mut vm.budget, slen)?
+                    for bi in 0..slen {
+                        if vm.strings[sid.to_u64()][bi] == 0u8 {
+                            fail runtime_err("string contains zeros")
+                        }
+                    }
+                    buf_charge(mut vm.budget, mut out, slen + 1)?
+                    out.bytes.push_bytes(vm.strings[sid.to_u64()])
+                    out.bytes.push_byte(0u8)
+                },
+                .LenStr(sz) => {
+                    let sid = need_str(mut vm, args, arg_i, "pack")?
+                    arg_i += 1
+                    let slen = vm.strings[sid.to_u64()].len()
+                    if sz < 8 && slen >= (1u64 << (sz * 8)) {
+                        fail runtime_err("string length does not fit in given size")
+                    }
+                    pack_int_bytes(mut vm.budget, mut out, slen, sz, .Unsigned, hdr.endian)?
+                    buf_charge(mut vm.budget, mut out, slen)?
+                    budget_charge_byte_steps(mut vm.budget, slen)?
+                    out.bytes.push_bytes(vm.strings[sid.to_u64()])
+                },
+            }
+        }
+    }
+    budget_release_mem(mut vm.budget, out.charged)
+    res?
+    [.Str(intern_vec(mut vm, out.bytes.into_vec())?)]
+}
+
+priv fn call_str_unpack(mut vm: VmState, move args: Vec<Val>) -> ChargedVals fails { LuaErr } {
+    let fmt_id = need_str(mut vm, args, 0, "unpack")?
+    let src_id = need_str(mut vm, args, 1, "unpack")?
+    let src_len = vm.strings[src_id.to_u64()].len()
+    let init_1 = opt_int(mut vm, args, 2, 1, "unpack")?
+    let rel = resolve_rel_pos(init_1, src_len)
+    if rel < 1 || rel > src_len.to_i64() + 1 {
+        fail runtime_err("bad argument #3 to 'unpack' (initial position out of string)")
+    }
+    let fmt_len = vm.strings[fmt_id.to_u64()].len()
+    let hdr = PackHeader.native()
+    let fpos: u64 = 0
+    let spos: u64 = (rel - 1).to_u64()
+    let out: Vec<Val> = []
+    let charged: u64 = 0
+    let res: Result<(), LuaErr> = try {
+        while fpos < fmt_len {
+            budget_charge_steps(mut vm.budget, 1)?
+            let (opt, nat_align) = next_pack_opt(vm.strings[fmt_id.to_u64()], mut fpos, mut hdr)?
+            let eff_align = effective_align(nat_align, hdr.max_align)?
+            let pad = align_pad(spos, eff_align)
+            if pad > src_len - spos {
+                fail runtime_err("data string too short")
+            }
+            spos += pad
+            let pushed: Option<Val> = match opt {
+                .Noop => .None,
+                .PadByte => {
+                    if spos >= src_len {
+                        fail runtime_err("data string too short")
+                    }
+                    spos += 1
+                    .None
+                },
+                .PadAlign(a) => {
+                    let ap = align_pad(spos, a)
+                    if ap > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    spos += ap
+                    .None
+                },
+                .SignedInt(sz) => {
+                    if sz > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let v = unpack_int_bytes(vm.strings[src_id.to_u64()], spos, sz, .Signed, hdr.endian)?
+                    spos += sz
+                    .Some(.Int(v))
+                },
+                .UnsignedInt(sz) => {
+                    if sz > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let v = unpack_int_bytes(vm.strings[src_id.to_u64()], spos, sz, .Unsigned, hdr.endian)?
+                    spos += sz
+                    .Some(.Int(v))
+                },
+                .Float32 => {
+                    if 4 > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let bits = unpack_int_bytes(vm.strings[src_id.to_u64()], spos, 4, .Unsigned, hdr.endian)?.to_u64().to_u32()
+                    spos += 4
+                    .Some(.Float(std.f32.from_bits(bits).to_f64()))
+                },
+                .Float64 => {
+                    if 8 > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let bits = unpack_int_bytes(vm.strings[src_id.to_u64()], spos, 8, .Unsigned, hdr.endian)?.to_u64()
+                    spos += 8
+                    .Some(.Float(std.f64.from_bits(bits)))
+                },
+                .FixedStr(sz) => {
+                    if sz > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let sv = intern_span(mut vm, src_id, spos, spos + sz)?
+                    spos += sz
+                    .Some(sv)
+                },
+                .ZeroStr => {
+                    let start = spos
+                    let found = false
+                    while spos < src_len {
+                        budget_charge_steps(mut vm.budget, 1)?
+                        if vm.strings[src_id.to_u64()][spos] == 0u8 {
+                            found = true
+                            break
+                        }
+                        spos += 1
+                    }
+                    if !found {
+                        fail runtime_err("unfinished string for format 'z'")
+                    }
+                    let sv = intern_span(mut vm, src_id, start, spos)?
+                    spos += 1
+                    .Some(sv)
+                },
+                .LenStr(sz) => {
+                    if sz > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let slen = unpack_int_bytes(vm.strings[src_id.to_u64()], spos, sz, .Unsigned, hdr.endian)?.to_u64()
+                    spos += sz
+                    if slen > src_len - spos {
+                        fail runtime_err("data string too short")
+                    }
+                    let sv = intern_span(mut vm, src_id, spos, spos + slen)?
+                    spos += slen
+                    .Some(sv)
+                },
+            }
+            if pushed is .Some(v) {
+                if out.len() >= MAX_PACK_RESULTS {
+                    fail runtime_err("too many results to unpack")
+                }
+                budget_charge_mem(mut vm.budget, 16)?
+                charged += 16
+                out.push(v)
+            }
+        }
+        budget_charge_mem(mut vm.budget, 16)?
+        charged += 16
+        out.push(.Int((spos + 1).to_i64()))
+    }
+    match res {
+        .Ok(()) => ChargedVals { vals: move out, bytes: charged },
+        .Err(e) => {
+            budget_release_mem(mut vm.budget, charged)
+            fail e
+        },
+    }
+}
+
+priv fn call_str_packsize(mut vm: VmState, move args: Vec<Val>) -> Vec<Val> fails { LuaErr } {
+    let fmt_id = need_str(mut vm, args, 0, "packsize")?
+    let fmt_len = vm.strings[fmt_id.to_u64()].len()
+    let hdr = PackHeader.native()
+    let pos: u64 = 0
+    let total: u64 = 0
+    while pos < fmt_len {
+        budget_charge_steps(mut vm.budget, 1)?
+        let (opt, nat_align) = next_pack_opt(vm.strings[fmt_id.to_u64()], mut pos, mut hdr)?
+        let eff_align = effective_align(nat_align, hdr.max_align)?
+        let pad = align_pad(total, eff_align)
+        if pad > MAX_PACK_SIZE - total {
+            fail runtime_err("format result too large")
+        }
+        total += pad
+        let add: u64 = match opt {
+            .Noop => 0,
+            .PadByte => 1,
+            .PadAlign(a) => align_pad(total, a),
+            .SignedInt(sz) | .UnsignedInt(sz) | .FixedStr(sz) => sz,
+            .Float32 => 4,
+            .Float64 => 8,
+            .ZeroStr | .LenStr(_) => fail runtime_err("variable-length format"),
+        }
+        if add > MAX_PACK_SIZE - total {
+            fail runtime_err("format result too large")
+        }
+        total += add
+    }
+    [.Int(total.to_i64())]
+}
