@@ -61,6 +61,6 @@ Judge design first. Leave mechanical syntax, formatting, and visibility to `bloo
 1. **New cache/domain?** Reuses `Stage<R>`, `store_v2`, or an existing pruned cache (no new sidecar or `*_DOMAIN`)?
 2. **New hash/key?** Uses the digest/envelope owner; full 256-bit, framed, tagged, order-honest, `stat`-free, non-zero; version bumped on input changes?
 3. **Duplicate or workaround?** Reuses/extends the canonical owner (fixing roots) instead of copying, mirroring a pass, or force-merging?
-4. **New/changed `pub` API?** Minimal (no test-only exports, internal `pub` widening, or compat shims; old path deleted with its last caller), matches [`style.md`](style.md), honest `needs`/`fails`/`///`?
+4. **New/changed `pub` API?** Minimal (no test-only exports, internal `pub` widening, or compat shims; old path deleted with its last caller), matches [`style.md`](style.md) ([Truthful outcomes](style.md#truthful-outcomes)), honest `needs`/`fails`/`///`?
 5. **New env var/flag/bypass?** Justified (no hidden bypass or unimplemented `--help` flag), `BLOOD_*`, via `compiler/drive_core/host.blood`, in `verdicts.blood` / `VERB_SPECS`?
 6. **Correctness, proof, rent?** Zero soundness bugs or in-diff defects; complexity pays rent; tests (plus LLVM/parser/runtime outside judges) cover it; non-trivial `perf` shows a measured before/after win?
