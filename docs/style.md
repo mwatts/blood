@@ -161,7 +161,25 @@ Routine absence is data; a broken requirement is failure; a broken invariant is 
 - **Live vs. *(target)*:** today `v[i]`/`a.at(id)` traps `bounds_check`, `m.get`/`v.get` fail `NotFound` and clone on hit, `get_view` returns `Option<view T>`, `get_cloned`/`Map.lookup` clone, `Arena.get` returns `Option<T>`. *(target)* Remove `Map.lookup`, make `get` (`Option<view T>` + `Option.cloned()`), `find`, and `pop` (`Option<T>`; today `Vec.pop` fails `NotFound`) return `Option`, add `require`, drop `_view`/`_cloned`/`_opt`. Search today: `Vec.find` returns `.None`, `std.text.find`/`Map.find` fail `NotFound`, `std.bytes.find`/`find_byte(from, to, x)` return end offset, `find_byte_opt(x)` returns `Option<u64>`, and `mask64` ([`std/bytes/ops.blood`](../std/bytes/ops.blood)) returns a bit mask (0 on miss).
 - **Absence, `try_*`, `_strict`:** `_opt` is forbidden *(target)*; conditional setters skipping `.None` use `*_if_some`. No op-specific `_or`/`_or_else` (use `Option.unwrap_or`/`unwrap_or_else`, or `??` for `fails`). Reserve `try_*` in new APIs strictly for immediate attempts that never block, wait, or grow/allocate (`Mutex.try_with`, `Vec.try_push`; today unbounded `Channel.try_send`/`try_recv` may grow and `Vec.try_pop` returns `Option`); failed `try_send` preserves its payload; never `try_parse`. Use `_strict` for the fallible twin of a fail-closed default (never `try_*` or `_checked`; omit if no twin exists).
 - **No new `.None` enum variants:** avoid `.None` on new `pub` or `priv` enums (collides with `Option.None` in leading-dot syntax); use `Option<T>` or a domain name (`Absent`, `Clamp`, `Hidden`). Service-layer `.None` is separate.
-- **Predicates and sizes:** `contains(x)`, `has_*()`, `is_*()`, `is_empty()`, `len()` (O(1) elements), `count()` (computed/filtered), `size()` (bytes), `capacity()` (reserved slots; *(target)*, renames `cap()`).
+- **Predicates and sizes:** `contains(x)`, `has_*()`, `is_*()`, `is_empty()`, `len()` (O(1) elements), `count()` (computed/filtered), `size()` (bytes), `capacity()` (reserved slots; *(target)*, renames `cap()`). A `bool` from `has_*` or `is_*` reports one fact. See [Truthful outcomes](#truthful-outcomes).
+
+### Truthful outcomes
+
+In new APIs, each caller-visible fact has one encoding: a success value, a `fails` variant, or one arm of a result enum. A `bool`, `Option.None`, or `true` that also means "locked", "rejected", or "empty" is the wrong signature.
+
+| Question the operation asks | Absence | Empty stored value | Precondition (locked, invalid input, denied, too large) |
+|---|---|---|---|
+| Speculative lookup (`get`, `find`) | data (`Option.None`) | its own result, not `None` | `fails` |
+| Required read (`require`, `load`) | `fails { NotFound }` | its own result, not `NotFound` and not `None` | `fails` |
+| Removal (`remove`, `delete`) | data, never `true` | not absence | `fails` |
+| Predicate (`has_*`, `contains`, `is_*`) | `false` | `false` only when that predicate defines empty as not present | `fails`, never `false` |
+
+- `true` from a removal means a value was removed. No removal is `Option.None` or a result arm such as `NotFound`. It is not `true`, and it is not `fails`, unless the operation's contract is "this key must already exist".
+- A stored empty value is not a missing key. When empty is illegal, the write `fails` with the package's empty variant. A later read of an empty value returns that empty outcome.
+- The port and every adapter share the outcomes of one operation. An adapter that cannot enter a state does not declare that failure and does not invent a success for it.
+- A caller keeps each outcome. Do not map `Locked` or an empty value onto `NotFound`.
+- The signature is the contract. Do not put an outcome only in `///`. When `bool` or `Option` joins two facts, return a result enum (`Found(T)` / `Empty`, `Deleted` / `NotFound`). Do not name an arm `.None`.
+- Tests assert each outcome alone: missing, empty, present, and each precondition.
 
 ### Modifier word order
 
