@@ -1,0 +1,320 @@
+/// Unit tests for pure sans-I/O `mcp.Client` wired directly against `mcp.Session`.
+namespace mcp
+
+@derive(Eq, Show, std.Json)
+priv struct ClientEchoArgs {
+    priv text: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ClientEchoOut {
+    priv echoed: str
+    priv length: u64
+}
+
+priv fn build_test_server() -> Session fails { Error } {
+    let schema = Schema.parse(
+        r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}"#,
+    )?
+    let tool = Tool.new("echo", "Echo text back.", move schema)
+        .with_title("Echo Tool")
+        .with_annotations(Tool.Annotations { read_only_hint: .Some(true) })
+    let catalog = Catalog.new(
+        tools: [move tool],
+        resources: .Static([
+            Resource {
+                uri: "file:///docs/readme.md",
+                name: "readme",
+                description: .Some("Project README"),
+                mime_type: .Some("text/markdown"),
+            },
+        ]),
+        resource_templates: [
+            Resource.Template {
+                uri_template: "file:///docs/{name}",
+                name: "docs-template",
+                mime_type: .Some("text/markdown"),
+            },
+        ],
+        prompts: .Static([
+            Prompt {
+                name: "summarize",
+                description: .Some("Summarize input"),
+                arguments: [Prompt.Argument { name: "topic", required: .Some(true) }],
+            },
+        ]),
+    )?
+    let cfg = Session.Config {
+        instructions: .Some("Use echo to test."),
+        tool_changes: .Notify,
+        resource_changes: .Notify,
+        prompt_changes: .Notify,
+        logging: .Enabled(.Info),
+        cache: CachePolicy { ttl: .Some(std.time.Duration { ns: 5_000_000_000 }), scope: .Private },
+        ..Session.Config.new("test-srv", "1.2.3")
+    }
+    Session.new(move cfg, move catalog)?
+}
+
+/// Pumps all queued outbound frames from `client` into `server`, invokes `on_event` for each
+/// server `Event`, and feeds all server outbound frames back into `client`.
+priv fn pump_pair(
+    mut client: Client,
+    mut server: Session,
+    on_event: |mut Session, Event| -> (),
+) -> Vec<Client.Event> fails { Error } {
+    let events: Vec<Client.Event> = []
+    while client.has_outbound() || server.has_outbound() {
+        let to_server = client.take_outbound()
+        for frame in move to_server {
+            assert_no_newlines(frame.bytes.view_of())
+            if server.feed(frame.bytes.view_of()) is .Some(ev) {
+                on_event(mut server, ev)
+            }
+        }
+        let to_client = server.take_outbound()
+        for frame in move to_client {
+            assert_no_newlines(frame.bytes.view_of())
+            if client.feed(frame.bytes.view_of())? is .Some(cev) {
+                events.push(move cev)
+            }
+        }
+    }
+    events
+}
+
+priv fn dispatch_test_event(mut s: Session, ev: Event) {
+    match ev {
+        .CallTool(call) => {
+            if call.name == "echo" {
+                let _ = s.notify_progress(
+                    call.id,
+                    Progress { progress: 1.0, total: .Some(2.0), message: .Some("working") },
+                )
+                let _ = s.log_call(call.id, .Info, .Some("echo"), "{\"step\":1}")
+                let out = match try call.decode<ClientEchoArgs>() {
+                    .Ok(args) => {
+                        let structured = ClientEchoOut {
+                            echoed: args.text.clone(),
+                            length: args.text.len(),
+                        }
+                        Tool.Result.structured<ClientEchoOut>(structured) catch {
+                            Error { message, .. } => Tool.Result.error(message),
+                        }
+                    }
+                    .Err(bad) => Tool.Result.error(bad.format()),
+                }
+                let _ = s.reply_tool(call.id, move out)
+            }
+        }
+        .ReadResource(req) => {
+            if req.uri == "file:///docs/readme.md" {
+                let _ = s.reply_resource_contents(req.id, [
+                    .Text {
+                        uri: req.uri.clone(),
+                        mime_type: .Some("text/markdown"),
+                        text: "# Hello MCP",
+                    },
+                ])
+            } else {
+                let _ = s.reply_error(req.id, resource_not_found(req.uri))
+            }
+        }
+        .GetPrompt(req) => {
+            let topic = if !req.arguments.is_empty() { req.arguments[0].1 } else { "general" }
+            let _ = s.reply_prompt(req.id, Prompt.Result {
+                description: .Some("Summary prompt"),
+                messages: [
+                    Prompt.Message { role: .User, content: .Text("Summarize $topic") },
+                ],
+            })
+        }
+        _ => ()
+    }
+}
+
+test "Client handshake lifecycle completes initialize, tools, resources, prompts, logging, and notifications" {
+    let server = build_test_server()?
+    let client = Client.new(Client.Config.new("test-cli", "0.9.0"))?
+    assert client.phase() is .Uninitialized
+    assert client.in_flight_len() == 0
+
+    // 1. initialize -> auto notifications/initialized -> Ready on both peers
+    let init_id = client.initialize()?
+    assert client.phase() is .Initializing
+    let saw_server_initialized = false
+    let evs = pump_pair(mut client, mut server) { mut s, ev =>
+        if ev is .Initialized { saw_server_initialized = true }
+        dispatch_test_event(mut s, ev)
+    }?
+    assert saw_server_initialized
+    assert server.phase() is .Ready
+    assert client.phase() is .Ready
+    assert client.protocol_version() == .V2025_11_25
+    assert evs.len() == 1
+    let .Response { id: got_init_id, reply: .Initialized(init_res) } = evs[0] else {
+        assert false
+        return
+    }
+    assert got_init_id == init_id
+    assert init_res.protocol_version == .V2025_11_25
+    assert init_res.server_info.name == "test-srv"
+    assert init_res.instructions == .Some("Use echo to test.")
+    assert init_res.capabilities.tools && init_res.capabilities.tools_list_changed
+    assert init_res.capabilities.resources && init_res.capabilities.prompts
+    assert init_res.capabilities.logging
+
+    // 2. ping + tools/list + resources/list + templates + prompts/list
+    let ping_id = client.ping()?
+    let tools_id = client.list_tools()?
+    let res_id = client.list_resources()?
+    let tpl_id = client.list_resource_templates()?
+    let prm_id = client.list_prompts()?
+    let log_id = client.set_log_level(.Debug)?
+    assert client.in_flight_len() == 6
+
+    let list_evs = pump_pair(mut client, mut server) { mut s, ev =>
+        dispatch_test_event(mut s, ev)
+    }?
+    assert client.in_flight_len() == 0
+    assert list_evs.len() == 6
+    assert list_evs[0] == .Response { id: ping_id, reply: .Pong }
+    assert list_evs[1] is .Response { id, reply: .ToolsList { tools, .. } }
+        && id == tools_id && tools.len() == 1 && tools[0].name == "echo"
+    assert list_evs[2] is .Response { id, reply: .ResourcesList(page) }
+        && id == res_id && page.items.len() == 1 && page.items[0].uri == "file:///docs/readme.md"
+    assert list_evs[3] is .Response { id, reply: .ResourceTemplatesList { templates, .. } }
+        && id == tpl_id && templates.len() == 1
+    assert list_evs[4] is .Response { id, reply: .PromptsList(page) }
+        && id == prm_id && page.items.len() == 1 && page.items[0].name == "summarize"
+    assert list_evs[5] == .Response { id: log_id, reply: .LogLevelSet }
+
+    // 3. tools/call with progressToken -> progress notification + log notification + structured result
+    let call_id = client.call_tool_typed<ClientEchoArgs>(
+        "echo",
+        ClientEchoArgs { text: "hello world" },
+        .Some(.Str("prog-1")),
+    )?
+    let call_evs = pump_pair(mut client, mut server) { mut s, ev =>
+        dispatch_test_event(mut s, ev)
+    }?
+    assert call_evs.len() == 3
+    assert call_evs[0] is .Notification(.Progress { token: .Str("prog-1"), progress })
+        && progress.progress == 1.0 && progress.total == .Some(2.0)
+    assert call_evs[1] is .Notification(.LogMessage { level: .Info, logger: .Some("echo"), .. })
+    let .Response { id: got_call_id, reply: .ToolCall(tool_res) } = call_evs[2] else {
+        assert false
+        return
+    }
+    assert got_call_id == call_id
+    assert !tool_res.is_error()
+    assert tool_res.structured is .Some(sc) && sc.as_str().contains("\"echoed\":\"hello world\"")
+
+    // 4. resources/read (found + -32002 not found) & prompts/get
+    let read_ok_id = client.read_resource("file:///docs/readme.md")?
+    let read_missing_id = client.read_resource("file:///docs/missing.md")?
+    let prompt_id = client.get_prompt("summarize", [("topic", "Blood MCP")])?
+    let rp_evs = pump_pair(mut client, mut server) { mut s, ev =>
+        dispatch_test_event(mut s, ev)
+    }?
+    assert rp_evs.len() == 3
+    assert rp_evs[0] is .Response { id, reply: .ResourceRead(contents) }
+        && id == read_ok_id && contents.len() == 1
+        && contents[0] is .Text { text: "# Hello MCP", .. }
+    assert rp_evs[1] is .Response { id, reply: .RpcError(err) }
+        && id == read_missing_id && err.code == ERROR_RESOURCE_NOT_FOUND
+    assert rp_evs[2] is .Response { id, reply: .PromptGet(pr) }
+        && id == prompt_id && pr.messages.len() == 1
+
+    // 5. Server-initiated notifications (list_changed + log)
+    assert server.notify_list_changed(.Tools)
+    assert server.log(.Warning, .Some("srv"), "\"disk low\"")
+    let srv_evs = pump_pair(mut client, mut server) { mut s, ev =>
+        dispatch_test_event(mut s, ev)
+    }?
+    assert srv_evs.len() == 2
+    assert srv_evs[0] == .Notification(.ListChanged(.Tools))
+    assert srv_evs[1] is .Notification(.LogMessage { level: .Warning, logger: .Some("srv"), .. })
+}
+
+test "Client modern 2026-07-28 stateless mode completes server/discover, tools/call, and resources/read" {
+    let server = build_test_server()?
+    let cfg = Client.Config {
+        log_level: .Some(.Info),
+        ..Client.Config.modern("modern-cli", "2.0.0")
+    }
+    let client = Client.new(move cfg)?
+    assert client.protocol_version() == .V2026_07_28
+
+    // Handshake-only methods are rejected fail-closed in modern mode.
+    assert (try client.initialize()) is .Err(Error { kind: .InvalidState, .. })
+    assert (try client.ping()) is .Err(Error { kind: .InvalidState, .. })
+    assert (try client.set_log_level(.Debug)) is .Err(Error { kind: .InvalidState, .. })
+
+    let disc_id = client.discover()?
+    let tools_id = client.list_tools()?
+    let call_id = client.call_tool_typed<ClientEchoArgs>(
+        "echo",
+        ClientEchoArgs { text: "stateless" },
+        .Some(.Int(7)),
+    )?
+    let read_id = client.read_resource("file:///docs/readme.md")?
+    let missing_id = client.read_resource("file:///docs/absent.md")?
+
+    let evs = pump_pair(mut client, mut server) { mut s, ev =>
+        dispatch_test_event(mut s, ev)
+    }?
+    assert server.phase() is .Uninitialized
+    assert client.phase() is .Ready
+    assert evs.len() == 7
+
+    let .Response { id: got_disc, reply: .Discovered(disc) } = evs[0] else {
+        assert false
+        return
+    }
+    assert got_disc == disc_id
+    assert disc.supported_versions.len() == 3 && disc.supported_versions[0] == .V2026_07_28
+    assert disc.server_info is .Some(info) && info.name == "test-srv"
+    assert disc.ttl_ms == .Some(5000u64)
+    assert disc.cache_scope == .Some(.Private)
+
+    assert evs[1] is .Response { id, reply: .ToolsList { tools, .. } }
+        && id == tools_id && tools.len() == 1
+    assert evs[2] is .Notification(.Progress { token: .Int(7), .. })
+    assert evs[3] is .Notification(.LogMessage { level: .Info, .. })
+    assert evs[4] is .Response { id, reply: .ToolCall(tr) }
+        && id == call_id && !tr.is_error()
+    assert evs[5] is .Response { id, reply: .ResourceRead(cs) }
+        && id == read_id && cs.len() == 1
+    // SEP-2164: modern resources/read translates -32002 to -32602.
+    assert evs[6] is .Response { id, reply: .RpcError(err) }
+        && id == missing_id && err.code == jsonrpc.ERR_INVALID_PARAMS
+}
+
+test "Client enforces config validation, max_in_flight, cancellation, and protocol errors" {
+    assert (try Client.new(Client.Config.new("", "1.0"))) is .Err(Error { kind: .InvalidConfig, .. })
+    assert (try Client.new(Client.Config.new("c", ""))) is .Err(Error { kind: .InvalidConfig, .. })
+    assert (try Client.new(Client.Config {
+        max_in_flight: 0,
+        ..Client.Config.new("c", "1.0")
+    })) is .Err(Error { kind: .InvalidConfig, .. })
+
+    let client = Client.new(Client.Config {
+        max_in_flight: 1,
+        max_message_bytes: 256,
+        ..Client.Config.new("c", "1.0")
+    })?
+    let id1 = client.ping()?
+    assert (try client.ping()) is .Err(Error { kind: .TooManyInFlight, .. })
+    assert client.cancel(id1, .Some("timeout"))
+    assert !client.cancel(id1)
+    assert client.in_flight_len() == 0
+
+    // Unknown response ID fails with ProtocolError.
+    assert (try client.feed("{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{}}"))
+        is .Err(Error { kind: .ProtocolError, .. })
+    // Oversized message fails with ProtocolError.
+    let big = std.bytes.Bytes.new()
+    big.resize(300, 'a')
+    assert (try client.feed(big.view_of())) is .Err(Error { kind: .ProtocolError, .. })
+}

@@ -1,0 +1,106 @@
+/// Unit tests for `mcp.stdio.ClientRunner` round-tripping with `mcp.stdio.Runner`.
+namespace mcp.stdio
+
+priv fn make_stdio_server() -> mcp.Session fails { mcp.Error } {
+    let tool = mcp.Tool.new("greet", "Say hello.", mcp.Schema.empty_object())
+    let catalog = mcp.Catalog.new(
+        tools: [move tool],
+        resources: .Static([
+            mcp.Resource { uri: "file:///hello.txt", name: "hello", mime_type: .Some("text/plain") },
+        ]),
+    )?
+    mcp.Session.new(mcp.Session.Config.new("stdio-srv", "1.0.0"), move catalog)?
+}
+
+/// Runs `mcp.stdio.Runner` over a captured stdin transcript and returns the server's stdout lines.
+priv fn run_server_turn(mut session: mcp.Session, input_ndjson: str) -> str fails { Error, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input_ndjson)
+        let runner = Runner.new()
+        while runner.next(mut session)? is .Some(ev) {
+            match ev {
+                .CallTool(call) => {
+                    let _ = session.reply_tool(call.id, mcp.Tool.Result.text("hi from stdio"))
+                }
+                .ReadResource(req) => {
+                    let _ = session.reply_resource_contents(req.id, [
+                        .Text { uri: req.uri.clone(), mime_type: .Some("text/plain"), text: "hello world" },
+                    ])
+                }
+                _ => ()
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+test "ClientRunner and Runner complete full initialize, tools/list, tools/call, resources/list, resources/read over stdio" {
+    let server = make_stdio_server()?
+    let client = mcp.Client.new(mcp.Client.Config.new("stdio-cli", "1.0.0"))?
+
+    // Turn 1: Client emits initialize -> Server answers initialize
+    let init_id = client.initialize()?
+    let cli_out_1 = provide { std.sys.Stdio.Capture } {
+        let cr = ClientRunner.new()
+        assert cr.flush(mut client)?
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+    let srv_out_1 = run_server_turn(mut server, cli_out_1)?
+
+    // Turn 2: Client consumes initialize reply (auto-flushing notifications/initialized),
+    // then queues tools/list, tools/call, resources/list, resources/read.
+    let tools_id = mcp.RequestId.to_rpc_id(init_id)
+    let _ = tools_id
+    let cli_out_2 = provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(srv_out_1)
+        let cr = ClientRunner.new(Config { read_chunk_bytes: 7 })
+        let ev = cr.next(mut client)?
+        assert ev is .Some(.Response { id, reply: .Initialized(res) })
+            && id == init_id && res.server_info.name == "stdio-srv"
+        assert cr.next(mut client)? is .None
+        assert cr.stop_reason() == .Eof
+
+        let _ = client.list_tools()?
+        let _ = client.call_tool("greet")?
+        let _ = client.list_resources()?
+        let _ = client.read_resource("file:///hello.txt")?
+        let cr2 = ClientRunner.new()
+        assert cr2.flush(mut client)?
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+
+    // Turn 3: Server consumes notifications/initialized + all 4 requests.
+    let srv_out_2 = run_server_turn(mut server, cli_out_2)?
+    assert server.phase() is .Ready
+
+    // Turn 4: Client reads all 4 responses back over stdio.
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(srv_out_2)
+        let cr = ClientRunner.new()
+        let evs: Vec<mcp.Client.Event> = []
+        while cr.next(mut client)? is .Some(ev) {
+            evs.push(move ev)
+        }
+        assert cr.stop_reason() == .Eof
+        assert evs.len() == 4
+        assert evs[0] is .Response { reply: .ToolsList { tools, .. }, .. } && tools.len() == 1
+        assert evs[1] is .Response { reply: .ToolCall(tr), .. }
+            && tr.content.len() == 1 && tr.content[0] == .Text("hi from stdio")
+        assert evs[2] is .Response { reply: .ResourcesList(page), .. } && page.items.len() == 1
+        assert evs[3] is .Response { reply: .ResourceRead(cs), .. }
+            && cs.len() == 1 && cs[0] is .Text { text: "hello world", .. }
+    }
+}
+
+test "ClientRunner handles BrokenPipe cleanly" {
+    provide { std.sys.Stdio.BrokenPipe } {
+        let client = mcp.Client.new(mcp.Client.Config.new("cli", "1.0"))?
+        let _ = client.ping()?
+        let cr = ClientRunner.new()
+        assert !cr.flush(mut client)?
+        assert cr.stop_reason() == .BrokenPipe
+        assert cr.next(mut client)? is .None
+    }
+}

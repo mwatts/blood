@@ -1,0 +1,303 @@
+/// Streamable HTTP + SSE server endpoint wrapping `mcp.Session` onto `pkg/http`.
+namespace mcp.http
+
+/// Configuration for a Streamable HTTP MCP `Server`.
+pub struct Server.Config {
+    /// Route path mounted on an `http.RouterBuilder` (defaults to `"/mcp"`).
+    pub path: str = "/mcp"
+    /// `Origin` header validation policy (defaults to `OriginPolicy.AllowLocalhost`).
+    pub origin_policy: OriginPolicy = .AllowLocalhost
+    /// Response encoding mode for `POST` requests (defaults to `ResponseMode.Auto`).
+    pub response_mode: ResponseMode = .Auto
+    /// Session tracking policy (defaults to `SessionMode.Stateful`).
+    pub session_mode: SessionMode = .Stateful
+    /// Explicit session ID to assign in stateful mode (defaults to `"mcp-session-1"`).
+    pub session_id: str = "mcp-session-1"
+}
+
+@derive(Eq, Show)
+priv struct StoredSseEvent {
+    priv seq: u64
+    priv payload: str
+}
+
+/// Streamable HTTP MCP server endpoint wrapping an `mcp.Session`.
+///
+/// Handles `POST` (JSON-RPC requests/notifications returning `application/json`, `text/event-stream`,
+/// or `202 Accepted`), `GET` (Server-Sent Events stream for server-initiated notifications with
+/// `Last-Event-ID` replay), and `DELETE` (stateful session termination returning `204 No Content`).
+pub struct Server {
+    priv config: Server.Config
+    priv session: mcp.Session
+    priv active_session_id: Option<str>
+    priv terminated: bool
+    priv next_event_seq: u64
+    priv sse_backlog: Vec<StoredSseEvent>
+}
+
+/// Constructs a `Server` wrapping `session` with `config`.
+pub fn Server.new(move session: mcp.Session, move config: Server.Config = Server.Config {}) -> Server fails { Error } {
+    if config.path.is_empty() || !config.path.starts_with("/") {
+        fail Error { kind: .InvalidConfig, message: "server path must start with '/'" }
+    }
+    if config.session_mode is .Stateful && config.session_id.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "stateful session_id must not be empty" }
+    }
+    Server {
+        config,
+        session,
+        active_session_id: .None,
+        terminated: false,
+        next_event_seq: 1,
+        sse_backlog: [],
+    }
+}
+
+/// Borrows the underlying `mcp.Session`.
+pub fn Server.session(srv: Server) -> view mcp.Session from { srv } {
+    srv.session
+}
+
+/// Returns the active `Mcp-Session-Id` once assigned in stateful mode, or `.None`.
+pub fn Server.session_id(srv: Server) -> Option<str> {
+    srv.active_session_id.clone()
+}
+
+/// Reports whether the stateful session has been terminated via `DELETE`.
+pub fn Server.is_terminated(srv: Server) -> bool {
+    srv.terminated
+}
+
+/// Registers the MCP Streamable HTTP routes (`POST`, `GET`, `DELETE`) for `path` on `b`
+/// using route IDs `base_id` (`POST`), `base_id + 1` (`GET`), and `base_id + 2` (`DELETE`).
+pub fn register_routes(
+    mut b: http.RouterBuilder,
+    path: str,
+    base_id: u32 = 1u32,
+) fails { http.RouteConflict } {
+    b.add(http.Method.Post, path, base_id)?
+    b.add(http.Method.Get, path, base_id + 1u32)?
+    b.add(http.Method.Delete, path, base_id + 2u32)?
+}
+
+/// Queues any unsolicited outbound notifications currently held by `srv.session` into the
+/// server-initiated `GET` SSE stream backlog.
+pub fn Server.collect_notifications(mut srv: Server) -> u64 {
+    if !srv.session.has_outbound() {
+        return 0
+    }
+    let frames = srv.session.take_outbound()
+    let count: u64 = 0
+    for frame in move frames {
+        let seq = srv.next_event_seq
+        srv.next_event_seq += 1
+        srv.sse_backlog.push(StoredSseEvent {
+            seq,
+            payload: frame.bytes.into_str_lossy(),
+        })
+        count += 1
+    }
+    count
+}
+
+/// Queues a server-initiated `notifications/*/list_changed` event into both `mcp.Session` and
+/// the `GET` SSE stream backlog.
+pub fn Server.notify_list_changed(mut srv: Server, kind: mcp.ListKind) -> bool {
+    if !srv.session.notify_list_changed(kind) {
+        return false
+    }
+    let _ = srv.collect_notifications()
+    true
+}
+
+/// Queues a server-initiated `notifications/message` log event into both `mcp.Session` and
+/// the `GET` SSE stream backlog.
+pub fn Server.log(
+    mut srv: Server,
+    level: mcp.LogLevel,
+    logger: Option<str>,
+    data_json: str,
+) -> bool {
+    if !srv.session.log(level, logger, data_json) {
+        return false
+    }
+    let _ = srv.collect_notifications()
+    true
+}
+
+/// Handles one incoming `http.Request` against `srv`, invoking `dispatch` whenever `mcp.Session`
+/// yields an application-level `mcp.Event`.
+pub fn Server.handle(
+    mut srv: Server,
+    req: http.Request,
+    dispatch: |mut mcp.Session, mcp.Event| -> (),
+) -> http.Response {
+    if !origin_allowed(srv.config.origin_policy, req.header("Origin")) {
+        return http.Response.text(403u16, "forbidden origin")
+    }
+    match req.method() {
+        .Post => handle_post(mut srv, req, dispatch),
+        .Get => handle_get(mut srv, req),
+        .Delete => handle_delete(mut srv, req),
+        _ => http.Response.wrong_method("GET, POST, DELETE"),
+    }
+}
+
+priv fn validate_session_header(srv: Server, req: http.Request) -> Option<http.Response> {
+    if srv.config.session_mode is .Stateless {
+        return .None
+    }
+    if srv.terminated {
+        return .Some(http.Response.text(404u16, "session terminated"))
+    }
+    let .Some(expected) = srv.active_session_id else {
+        return .None
+    }
+    match req.header(HEADER_SESSION_ID) {
+        .None => .Some(http.Response.text(400u16, "missing Mcp-Session-Id header")),
+        .Some(got) => if got == expected {
+            .None
+        } else {
+            .Some(http.Response.text(404u16, "unknown Mcp-Session-Id"))
+        },
+    }
+}
+
+priv fn active_protocol_version_str(srv: Server) -> Option<str> {
+    match srv.session.phase() {
+        .Uninitialized => .None,
+        .Initializing { version, .. } | .Ready { version, .. } => .Some(version.to_str()),
+    }
+}
+
+priv fn attach_mcp_headers(
+    srv: Server,
+    move resp: http.Response,
+    protocol_version: Option<str>,
+) -> http.Response {
+    if srv.active_session_id is .Some(sid) {
+        resp = resp.with_header(HEADER_SESSION_ID, sid)
+    }
+    if protocol_version is .Some(ver) {
+        resp = resp.with_header(HEADER_PROTOCOL_VERSION, ver)
+    }
+    resp
+}
+
+priv fn handle_post(
+    mut srv: Server,
+    req: http.Request,
+    dispatch: |mut mcp.Session, mcp.Event| -> (),
+) -> http.Response {
+    let accept = req.header("Accept")
+    let wants_json = accept_allows(accept, MIME_JSON)
+    let wants_sse = accept_allows(accept, MIME_SSE)
+    if !wants_json && !wants_sse {
+        return http.Response.text(406u16, "Accept must allow application/json or text/event-stream")
+    }
+    let .Some(ct) = req.header("Content-Type") else {
+        return http.Response.text(415u16, "Content-Type must be application/json")
+    }
+    if !content_type_is(ct, MIME_JSON) {
+        return http.Response.text(415u16, "Content-Type must be application/json")
+    }
+    if validate_session_header(srv, req) is .Some(err_resp) {
+        return err_resp
+    }
+    // Flush any pending unsolicited notifications to the GET SSE backlog before handling POST.
+    let _ = srv.collect_notifications()
+
+    let was_uninitialized = srv.session.phase() is .Uninitialized
+    let body = req.body_bytes()
+    if srv.session.feed(body) is .Some(ev) {
+        dispatch(mut srv.session, ev)
+    }
+
+    if was_uninitialized && srv.config.session_mode is .Stateful && !(srv.session.phase() is .Uninitialized) {
+        srv.active_session_id = .Some(srv.config.session_id.clone())
+    }
+
+    let proto_hdr: Option<str> = match active_protocol_version_str(srv) {
+        .Some(v) => .Some(v),
+        .None => req.header(HEADER_PROTOCOL_VERSION),
+    }
+
+    let frames = srv.session.take_outbound()
+    if frames.is_empty() {
+        return attach_mcp_headers(srv, http.Response.empty(202u16), proto_hdr)
+    }
+
+    let use_sse = match srv.config.response_mode {
+        .Sse => wants_sse,
+        .Json => frames.len() > 1 && wants_sse,
+        .Auto => (frames.len() > 1 || !wants_json) && wants_sse,
+    }
+
+    if use_sse {
+        let buf = std.bytes.Bytes.new()
+        for frame in move frames {
+            let seq = srv.next_event_seq
+            srv.next_event_seq += 1
+            push_sse_json_event(mut buf, "$seq", frame.bytes.into_str_lossy())
+        }
+        let resp = http.Response.bytes(200u16, buf.into_vec())
+            .with_content_type(MIME_SSE)
+            .with_header("Cache-Control", "no-cache")
+        return attach_mcp_headers(srv, move resp, proto_hdr)
+    }
+
+    // Single JSON-RPC reply as `application/json`.
+    let reply_bytes = frames[frames.len() - 1].bytes.clone().into_vec()
+    let resp = http.Response.bytes(200u16, move reply_bytes)
+        .with_content_type(MIME_JSON)
+    attach_mcp_headers(srv, move resp, proto_hdr)
+}
+
+priv fn handle_get(mut srv: Server, req: http.Request) -> http.Response {
+    if !accept_allows(req.header("Accept"), MIME_SSE) {
+        return http.Response.text(406u16, "GET requires Accept: text/event-stream")
+    }
+    if validate_session_header(srv, req) is .Some(err_resp) {
+        return err_resp
+    }
+    let _ = srv.collect_notifications()
+    let after_seq: u64 = match req.header(HEADER_LAST_EVENT_ID) {
+        .Some(raw) => {
+            let at: u64 = 0
+            std.bytes.parse_u64(raw, 10, mut at) catch {
+                std.Malformed { .. } => 0u64,
+                std.Overflow {} => 0u64,
+            }
+        }
+        .None => 0u64,
+    }
+    let buf = std.bytes.Bytes.new()
+    let emitted: u64 = 0
+    for i in 0..srv.sse_backlog.len() {
+        let ev = srv.sse_backlog[i]
+        if ev.seq > after_seq {
+            push_sse_json_event(mut buf, "${ev.seq}", ev.payload)
+            emitted += 1
+        }
+    }
+    if emitted == 0 {
+        http.sse_keepalive(mut buf)
+    }
+    let resp = http.Response.bytes(200u16, buf.into_vec())
+        .with_content_type(MIME_SSE)
+        .with_header("Cache-Control", "no-cache")
+    attach_mcp_headers(srv, move resp, active_protocol_version_str(srv))
+}
+
+priv fn handle_delete(mut srv: Server, req: http.Request) -> http.Response {
+    if srv.config.session_mode is .Stateless {
+        return http.Response.status(405u16)
+    }
+    if validate_session_header(srv, req) is .Some(err_resp) {
+        return err_resp
+    }
+    srv.terminated = true
+    srv.active_session_id = .None
+    srv.sse_backlog.clear()
+    http.Response.no_content()
+}

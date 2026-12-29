@@ -1,0 +1,325 @@
+/// Tests for `pkg/mcp/http` Streamable HTTP + SSE server and client over both
+/// zero-socket `http.Call.Loopback` and live TCP `http.BoundServer` + `http.ClientFetch`.
+namespace mcp.http
+
+@derive(Eq, Show, std.Json)
+priv struct HttpEchoArgs {
+    priv msg: str
+}
+
+priv fn build_http_session() -> mcp.Session fails { mcp.Error } {
+    let schema = mcp.Schema.parse(
+        r#"{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}"#,
+    )?
+    let tool = mcp.Tool.new("echo", "Echo with progress.", move schema)
+    let catalog = mcp.Catalog.new(
+        tools: [move tool],
+        resources: .Static([
+            mcp.Resource {
+                uri: "file:///notes/hello.md",
+                name: "hello",
+                mime_type: .Some("text/markdown"),
+            },
+        ]),
+        prompts: .Static([
+            mcp.Prompt {
+                name: "greet",
+                description: .Some("Greeting prompt"),
+                arguments: [mcp.Prompt.Argument { name: "who", required: .Some(true) }],
+            },
+        ]),
+    )?
+    let cfg = mcp.Session.Config {
+        tool_changes: .Notify,
+        logging: .Enabled(.Info),
+        ..mcp.Session.Config.new("http-mcp-srv", "1.0.0")
+    }
+    mcp.Session.new(move cfg, move catalog)?
+}
+
+priv fn dispatch_http_event(mut s: mcp.Session, ev: mcp.Event) {
+    match ev {
+        .CallTool(call) => {
+            let _ = s.notify_progress(
+                call.id,
+                mcp.Progress { progress: 1.0, total: .Some(2.0), message: .Some("halfway") },
+            )
+            let out = match try call.decode<HttpEchoArgs>() {
+                .Ok(args) => mcp.Tool.Result.text("echo:${args.msg}"),
+                .Err(bad) => mcp.Tool.Result.error(bad.format()),
+            }
+            let _ = s.reply_tool(call.id, move out)
+        }
+        .ReadResource(req) => {
+            if req.uri == "file:///notes/hello.md" {
+                let _ = s.reply_resource_contents(req.id, [
+                    .Text {
+                        uri: req.uri.clone(),
+                        mime_type: .Some("text/markdown"),
+                        text: "# Streamable HTTP",
+                    },
+                ])
+            } else {
+                let _ = s.reply_error(req.id, mcp.resource_not_found(req.uri))
+            }
+        }
+        .GetPrompt(req) => {
+            let who = if !req.arguments.is_empty() { req.arguments[0].1 } else { "world" }
+            let _ = s.reply_prompt(req.id, mcp.Prompt.Result {
+                description: .Some("Greet user"),
+                messages: [mcp.Prompt.Message { role: .User, content: .Text("Hello, $who!") }],
+            })
+        }
+        _ => ()
+    }
+}
+
+priv layer McpTestApp(srv_box: std.sync.Shared<std.sync.Mutex<Server>>, path: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_routes(mut b, path, 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return res
+        }
+        std.sync.Shared.with_mutex<Server, http.Response>(srv_box) { mut srv =>
+            srv.handle(req) { mut session, ev =>
+                dispatch_http_event(mut session, ev)
+            }
+        }
+    }
+}
+
+priv fn wait_server_ready(h: http.ServerHandle) {
+    for _ in 0u64..200u64 {
+        if h.is_ready() || h.is_done() {
+            return
+        }
+        let _ = h.wait_timeout(5_000_000u64)
+    }
+}
+
+test "Streamable HTTP stateful lifecycle over Loopback: initialize, tools/call SSE progress, resources, prompts, GET SSE, DELETE" {
+    let session = build_http_session()?
+    let server = Server.new(move session, Server.Config {
+        path: "/mcp",
+        session_id: "sess-loop-42",
+        ..Server.Config {}
+    })?
+    let srv_box = std.sync.Shared.new_mutex<Server>(move server)
+    defer std.sync.Shared.release_mutex<Server>(move srv_box)
+
+    provide { McpTestApp(srv_box, "/mcp"), http.Call.Loopback } {
+        let client = Client.new(Client.Config.new("http://127.0.0.1/mcp", "loop-cli", "1.0.0"))?
+
+        // 1. Handshake initialize + auto notifications/initialized (202 Accepted) + Mcp-Session-Id
+        let init_res = client.initialize()?
+        assert init_res.server_info.name == "http-mcp-srv"
+        assert init_res.protocol_version == .V2025_11_25
+        assert client.session_id() == .Some("sess-loop-42")
+
+        // 2. ping + tools/list
+        client.ping()?
+        let (tools, _) = client.list_tools()?
+        assert tools.len() == 1 && tools[0].name == "echo"
+
+        // 3. tools/call with progressToken -> Server switches to text/event-stream (SSE) with progress + reply!
+        let args = mcp.JsonObject.from_typed<HttpEchoArgs>(HttpEchoArgs { msg: "streamable" })?
+        let (tool_res, notes) = client.call_tool("echo", .Some(move args), .Some(.Str("tok-1")))?
+        assert !tool_res.is_error()
+        assert tool_res.content.len() == 1 && tool_res.content[0] == .Text("echo:streamable")
+        assert notes.len() == 1
+        assert notes[0] is .Progress { token: .Str("tok-1"), progress }
+            && progress.progress == 1.0 && progress.total == .Some(2.0)
+        assert client.last_event_id() is .Some(_)
+
+        // 4. resources/list, resources/read, prompts/list, prompts/get
+        let rpage = client.list_resources()?
+        assert rpage.items.len() == 1 && rpage.items[0].uri == "file:///notes/hello.md"
+        let contents = client.read_resource("file:///notes/hello.md")?
+        assert contents.len() == 1 && contents[0] is .Text { text: "# Streamable HTTP", .. }
+
+        let ppage = client.list_prompts()?
+        assert ppage.items.len() == 1 && ppage.items[0].name == "greet"
+        let pr = client.get_prompt("greet", [("who", "Blood")])?
+        assert pr.messages.len() == 1 && pr.messages[0].content == .Text("Hello, Blood!")
+
+        // 5. Server queues unsolicited tools/list_changed -> client polls GET SSE stream & resumes with Last-Event-ID
+        let queued = std.sync.Shared.with_mutex<Server, bool>(srv_box) { mut srv =>
+            srv.notify_list_changed(.Tools)
+        }
+        assert queued
+        let polled1 = client.poll_sse()?
+        assert polled1.len() == 1 && polled1[0] == .ListChanged(.Tools)
+        // Re-polling with Last-Event-ID does not replay already-seen events.
+        let polled2 = client.poll_sse()?
+        assert polled2.is_empty()
+
+        // 6. DELETE terminates session -> subsequent request fails with SessionNotFound (404).
+        client.close()?
+        assert client.session_id() is .None
+        assert (try client.ping()) is .Err(Error { kind: .SessionNotFound, status: 404, .. })
+    }
+}
+
+test "Streamable HTTP modern 2026-07-28 stateless mode with forced SSE responses" {
+    let session = build_http_session()?
+    let server = Server.new(move session, Server.Config {
+        path: "/mcp",
+        response_mode: .Sse,
+        session_mode: .Stateless,
+        ..Server.Config {}
+    })?
+    let srv_box = std.sync.Shared.new_mutex<Server>(move server)
+    defer std.sync.Shared.release_mutex<Server>(move srv_box)
+
+    provide { McpTestApp(srv_box, "/mcp"), http.Call.Loopback } {
+        let client = Client.new(Client.Config.modern("http://127.0.0.1/mcp", "mod-cli", "2.0.0"))?
+        let disc = client.discover()?
+        assert disc.supported_versions.len() == 3 && disc.supported_versions[0] == .V2026_07_28
+        assert client.session_id() is .None
+
+        let (tools, _) = client.list_tools()?
+        assert tools.len() == 1
+        let args = mcp.JsonObject.from_typed<HttpEchoArgs>(HttpEchoArgs { msg: "modern-sse" })?
+        let (tr, notes) = client.call_tool("echo", .Some(move args), .Some(.Int(9)))?
+        assert tr.content.len() == 1 && tr.content[0] == .Text("echo:modern-sse")
+        assert notes.len() == 1 && notes[0] is .Progress { token: .Int(9), .. }
+        let contents = client.read_resource("file:///notes/hello.md")?
+        assert contents.len() == 1
+    }
+}
+
+test "Streamable HTTP enforces Origin DNS-rebinding defense, Accept, Content-Type, and Mcp-Session-Id" {
+    let session = build_http_session()?
+    let server = Server.new(move session, Server.Config {
+        path: "/mcp",
+        origin_policy: .AllowLocalhost,
+        session_id: "sess-sec-1",
+        ..Server.Config {}
+    })?
+    let srv_box = std.sync.Shared.new_mutex<Server>(move server)
+    defer std.sync.Shared.release_mutex<Server>(move srv_box)
+
+    provide { McpTestApp(srv_box, "/mcp"), http.Call.Loopback } {
+        // Bad Origin -> 403 Forbidden
+        let bad_origin = http.ClientRequest.post("http://127.0.0.1/mcp")
+            .with_header("Origin", "https://evil.example")?
+            .with_header("Accept", ACCEPT_STREAMABLE)?
+            .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+        let r_origin = http.Call.execute(bad_origin)?
+        assert r_origin.status == 403u16
+
+        // Disallowed Accept -> 406 Not Acceptable
+        let bad_accept = http.ClientRequest.post("http://127.0.0.1/mcp")
+            .with_header("Accept", "text/plain")?
+            .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+        let r_accept = http.Call.execute(bad_accept)?
+        assert r_accept.status == 406u16
+
+        // Wrong Content-Type -> 415 Unsupported Media Type
+        let bad_ct = http.ClientRequest.post("http://127.0.0.1/mcp")
+            .with_header("Accept", ACCEPT_STREAMABLE)?
+            .with_text_body("hello")
+        let r_ct = http.Call.execute(bad_ct)?
+        assert r_ct.status == 415u16
+
+        // Initialize with valid localhost Origin -> establishes sess-sec-1
+        let cli = Client.new(Client.Config {
+            extra_headers: [("Origin", "http://localhost:3000")],
+            ..Client.Config.new("http://127.0.0.1/mcp", "sec-cli", "1.0.0")
+        })?
+        let _ = cli.initialize()?
+
+        // Request missing Mcp-Session-Id -> 400 Bad Request
+        let no_sid = http.ClientRequest.post("http://127.0.0.1/mcp")
+            .with_header("Accept", ACCEPT_STREAMABLE)?
+            .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}")
+        let r_no_sid = http.Call.execute(no_sid)?
+        assert r_no_sid.status == 400u16
+
+        // Request with wrong Mcp-Session-Id -> 404 Not Found
+        let bad_sid = http.ClientRequest.post("http://127.0.0.1/mcp")
+            .with_header("Accept", ACCEPT_STREAMABLE)?
+            .with_header(HEADER_SESSION_ID, "wrong-session")?
+            .with_json_body("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}")
+        let r_bad_sid = http.Call.execute(bad_sid)?
+        assert r_bad_sid.status == 404u16
+    }
+}
+
+test "Streamable HTTP live TCP loopback round-trip via BoundServer and ClientFetch" {
+    let session = build_http_session()?
+    let server = Server.new(move session, Server.Config {
+        path: "/mcp",
+        session_id: "live-tcp-1",
+        ..Server.Config {}
+    })?
+    let srv_box = std.sync.Shared.new_mutex<Server>(move server)
+    defer std.sync.Shared.release_mutex<Server>(move srv_box)
+
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        McpTestApp(srv_box, "/mcp"),
+        http.Exchange.FromApp,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.LiteralLookup,
+    } {
+        provide { std.sys.TlsRoots.Empty } {
+            provide {
+                http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+                http.Call.FromClient,
+            } {
+        let (bound, handle): (http.BoundServer, http.ServerHandle) =
+            http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })?
+        defer handle.release()
+        let port = bound.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+
+        let cli_ok: bool = scope {
+            let t_cli = fork {
+                defer h_cli.shutdown()
+                wait_server_ready(h_cli)
+                let ok = try {
+                    let url = "http://127.0.0.1:$port/mcp"
+                    let client = Client.new(Client.Config.new(url, "tcp-cli", "1.0.0"))?
+                    let init_res = client.initialize()?
+                    assert init_res.server_info.name == "http-mcp-srv"
+                    assert client.session_id() == .Some("live-tcp-1")
+
+                    let (tools, _) = client.list_tools()?
+                    assert tools.len() == 1 && tools[0].name == "echo"
+
+                    let args = mcp.JsonObject.from_typed<HttpEchoArgs>(HttpEchoArgs { msg: "over-tcp" })?
+                    let (tr, notes) = client.call_tool("echo", .Some(move args), .Some(.Int(3)))?
+                    assert tr.content.len() == 1 && tr.content[0] == .Text("echo:over-tcp")
+                    assert notes.len() == 1 && notes[0] is .Progress { token: .Int(3), .. }
+
+                    let rpage = client.list_resources()?
+                    assert rpage.items.len() == 1
+                    let contents = client.read_resource("file:///notes/hello.md")?
+                    assert contents.len() == 1 && contents[0] is .Text { text: "# Streamable HTTP", .. }
+
+                    client.close()?
+                    true
+                } catch {
+                    Error { .. } => false,
+                    mcp.Error { .. } => false,
+                }
+                ok
+            }
+            errdefer { let _ = std.tasks.Task.join_ok(move t_cli) }
+            bound.run()?
+            std.tasks.Task.join_ok(move t_cli)
+        }
+        assert cli_ok
+            }
+        }
+    }
+}

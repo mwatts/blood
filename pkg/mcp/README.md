@@ -1,13 +1,22 @@
-# `pkg/mcp` and `pkg/mcp/stdio`
+# `pkg/mcp`, `pkg/mcp/stdio`, and `pkg/mcp/http`
 
-Pure-Blood, zero-`unsafe`, sans-I/O Model Context Protocol (MCP) server core (`namespace mcp`,
-`caps: []`) layered on `pkg/jsonrpc`, paired with a thin newline-delimited JSON-RPC transport
-(`pkg/mcp/stdio`, `namespace mcp.stdio`, `caps: [.Stdio]`).
+Pure-Blood, zero-`unsafe`, sans-I/O Model Context Protocol (MCP) server and client core
+(`namespace mcp`, `caps: []`) layered on `pkg/jsonrpc`, paired with:
+- `pkg/mcp/stdio` (`namespace mcp.stdio`, `caps: [.Stdio]`): bounded newline-delimited JSON-RPC
+  stdio transport (`Runner` for `mcp.Session`, `ClientRunner` for `mcp.Client`).
+- `pkg/mcp/http` (`namespace mcp.http`): Streamable HTTP and Server-Sent Events (SSE) transport
+  (`Server` wrapping `mcp.Session` onto `pkg/http`, and `Client` wrapping `mcp.Client` over
+  `needs { http.Call }` with `Mcp-Session-Id`, `MCP-Protocol-Version`, `Origin` validation,
+  `POST` JSON/SSE responses, `GET` SSE streams with `Last-Event-ID`, and `DELETE` teardown).
 
 Instead of storing callbacks or erasing effects behind a trait, `mcp.Session` answers protocol
 requests (`server/discover`, `initialize`, `ping`, cached `*/list`, `logging/setLevel`) directly
-and yields typed `mcp.Event` values to your own loop. Handlers run with arbitrary `needs`, `fails`,
-mutable local state, and `std.mem.Arena`.
+and yields typed `mcp.Event` values to your own loop. Symmetrically, `mcp.Client` builds compact
+outbound requests (`initialize`, `discover`, `ping`, `list_tools`, `call_tool`, `list_resources`,
+`list_resource_templates`, `read_resource`, `list_prompts`, `get_prompt`, `set_log_level`,
+`cancel`), tracks in-flight `RequestId` values, and decodes server responses and notifications
+via `feed` for both handshake-era (`2025-06-18`, `2025-11-25`) and modern stateless (`2026-07-28`)
+sessions. Handlers run with arbitrary `needs`, `fails`, mutable local state, and `std.mem.Arena`.
 
 ## Supported protocol surface
 

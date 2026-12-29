@@ -1,0 +1,440 @@
+/// Streamable HTTP + SSE MCP client transport wrapping `mcp.Client` over `needs { http.Call }`.
+namespace mcp.http
+
+/// Configuration for a Streamable HTTP MCP `Client`.
+pub struct Client.Config {
+    /// Target MCP Streamable HTTP endpoint URL (for example `"http://127.0.0.1:8080/mcp"`).
+    pub endpoint: str
+    /// Underlying sans-I/O `mcp.Client.Config`.
+    pub mcp: mcp.Client.Config
+    /// Optional pre-existing `Mcp-Session-Id` to resume.
+    pub session_id: Option<str> = .None
+    /// Optional extra HTTP headers (such as `"Authorization"`).
+    pub extra_headers: Vec<(str, str)> = []
+    /// HTTP request timeout settings.
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default()
+}
+
+/// Builds a handshake-era `mcp.http.Client.Config` for `endpoint`.
+pub fn Client.Config.new(move endpoint: str, move name: str, move version: str) -> Client.Config {
+    Client.Config {
+        endpoint,
+        mcp: mcp.Client.Config.new(move name, move version),
+    }
+}
+
+/// Builds a modern (`2026-07-28`) stateless `mcp.http.Client.Config` for `endpoint`.
+pub fn Client.Config.modern(move endpoint: str, move name: str, move version: str) -> Client.Config {
+    Client.Config {
+        endpoint,
+        mcp: mcp.Client.Config.modern(move name, move version),
+    }
+}
+
+/// Streamable HTTP + SSE MCP client layered on `mcp.Client` and `http.Call`.
+///
+/// Works identically over `http.Call.Loopback` (zero-socket tests) and live TCP sockets
+/// (`http.ClientFetch` + `http.Call.FromClient`).
+pub struct Client {
+    priv endpoint: str
+    priv inner: mcp.Client
+    priv session_id: Option<str>
+    priv last_event_id: Option<str>
+    priv extra_headers: Vec<(str, str)>
+    priv timeout: http.ClientTimeout
+}
+
+/// Constructs a Streamable HTTP MCP `Client`.
+pub fn Client.new(move config: Client.Config) -> Client fails { Error } {
+    if config.endpoint.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "endpoint URL must not be empty" }
+    }
+    let inner = mcp.Client.new(move config.mcp) catch {
+        mcp.Error { message, .. } => fail Error { kind: .InvalidConfig, message },
+    }
+    Client {
+        endpoint: config.endpoint,
+        inner,
+        session_id: config.session_id,
+        last_event_id: .None,
+        extra_headers: config.extra_headers,
+        timeout: config.timeout,
+    }
+}
+
+/// Borrows the underlying sans-I/O `mcp.Client`.
+pub fn Client.inner(c: Client) -> view mcp.Client from { c } {
+    c.inner
+}
+
+/// Returns the current server-assigned `Mcp-Session-Id`, if any.
+pub fn Client.session_id(c: Client) -> Option<str> {
+    c.session_id.clone()
+}
+
+/// Returns the last SSE event ID received from the server, if any.
+pub fn Client.last_event_id(c: Client) -> Option<str> {
+    c.last_event_id.clone()
+}
+
+/// Sends all queued outbound frames from `c.inner` via `POST` to `c.endpoint`, decoding both
+/// `application/json` and `text/event-stream` (SSE) replies and feeding them back into `c.inner`.
+/// Continues flushing if feeding a response produces follow-up frames (such as
+/// `notifications/initialized` after `initialize`).
+pub fn Client.flush(mut c: Client) -> Vec<mcp.Client.Event> needs { http.Call } fails { Error } {
+    let events: Vec<mcp.Client.Event> = []
+    while c.inner.has_outbound() {
+        let frames = c.inner.take_outbound()
+        for frame in move frames {
+            let body_str = frame.bytes.into_str_lossy()
+            let req = build_post_request(c, body_str)?
+            let resp = http.Call.execute(req) catch {
+                err => fail Error {
+                    kind: .HttpTransport,
+                    message: "HTTP POST failed: ${std.text.show(err)}",
+                },
+            }
+            if resp.header(HEADER_SESSION_ID) is .Some(sid) && !sid.is_empty() {
+                c.session_id = .Some(sid)
+            }
+            if resp.status == 202u16 {
+                continue
+            }
+            if resp.status == 404u16 {
+                fail Error {
+                    kind: .SessionNotFound,
+                    status: 404u16,
+                    message: "MCP HTTP session not found or terminated",
+                }
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail Error {
+                    kind: .UnexpectedStatus,
+                    status: resp.status,
+                    message: "unexpected HTTP status ${resp.status} from MCP endpoint",
+                }
+            }
+            let ct = resp.header("Content-Type") ?? ""
+            if content_type_is(ct, MIME_SSE) {
+                feed_sse_bytes(mut c, resp.body.view_of(), mut events)?
+            } else if content_type_is(ct, MIME_JSON) {
+                if !resp.body.is_empty() {
+                    if feed_inner(mut c, resp.body.view_of())? is .Some(ev) {
+                        events.push(move ev)
+                    }
+                }
+            } else {
+                fail Error {
+                    kind: .InvalidContentType,
+                    status: resp.status,
+                    message: "unsupported MCP HTTP Content-Type: $ct",
+                }
+            }
+        }
+    }
+    events
+}
+
+/// Polls server-initiated notifications from `GET` on `c.endpoint` (`Accept: text/event-stream`),
+/// sending `Last-Event-ID` when previously seen.
+pub fn Client.poll_sse(mut c: Client) -> Vec<mcp.Client.Notification> needs { http.Call } fails { Error } {
+    let req = build_get_request(c)?
+    let resp = http.Call.execute(req) catch {
+        err => fail Error {
+            kind: .HttpTransport,
+            message: "HTTP GET SSE failed: ${std.text.show(err)}",
+        },
+    }
+    if resp.status == 404u16 {
+        fail Error {
+            kind: .SessionNotFound,
+            status: 404u16,
+            message: "MCP HTTP session not found or terminated",
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail Error {
+            kind: .UnexpectedStatus,
+            status: resp.status,
+            message: "unexpected HTTP status ${resp.status} on GET SSE",
+        }
+    }
+    let ct = resp.header("Content-Type") ?? ""
+    if !content_type_is(ct, MIME_SSE) {
+        fail Error {
+            kind: .InvalidContentType,
+            status: resp.status,
+            message: "GET SSE expected text/event-stream, got: $ct",
+        }
+    }
+    let evs: Vec<mcp.Client.Event> = []
+    feed_sse_bytes(mut c, resp.body.view_of(), mut evs)?
+    let notes: Vec<mcp.Client.Notification> = []
+    for ev in move evs {
+        if move ev is .Notification(note) {
+            notes.push(move note)
+        }
+    }
+    notes
+}
+
+/// Sends `DELETE` to terminate an active stateful MCP HTTP session and clears `c.session_id`.
+pub fn Client.close(mut c: Client) needs { http.Call } fails { Error } {
+    let req = build_delete_request(c)?
+    let resp = http.Call.execute(req) catch {
+        err => fail Error {
+            kind: .HttpTransport,
+            message: "HTTP DELETE failed: ${std.text.show(err)}",
+        },
+    }
+    if resp.status == 404u16 {
+        c.session_id = .None
+        fail Error {
+            kind: .SessionNotFound,
+            status: 404u16,
+            message: "MCP HTTP session already terminated",
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail Error {
+            kind: .UnexpectedStatus,
+            status: resp.status,
+            message: "unexpected HTTP status ${resp.status} on DELETE",
+        }
+    }
+    c.session_id = .None
+}
+
+/// Performs handshake-era `initialize` followed automatically by `notifications/initialized`.
+pub fn Client.initialize(mut c: Client) -> mcp.InitializeResult needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.initialize())?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .Initialized(res) => res,
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to initialize" },
+    }
+}
+
+/// Performs modern (`2026-07-28`) `server/discover`.
+pub fn Client.discover(mut c: Client) -> mcp.DiscoverResult needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.discover())?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .Discovered(res) => res,
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to server/discover" },
+    }
+}
+
+/// Performs handshake-era `ping`.
+pub fn Client.ping(mut c: Client) needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.ping())?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .Pong => (),
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to ping" },
+    }
+}
+
+/// Lists tools via `tools/list`.
+pub fn Client.list_tools(
+    mut c: Client,
+    cursor: Option<str> = .None,
+) -> (Vec<mcp.Tool>, Option<str>) needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.list_tools(cursor))?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .ToolsList { tools, next_cursor } => (move tools, next_cursor),
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to tools/list" },
+    }
+}
+
+/// Invokes `tools/call` and returns `(Tool.Result, notifications)` (capturing any SSE progress
+/// or log notifications delivered alongside the tool result).
+pub fn Client.call_tool(
+    mut c: Client,
+    name: str,
+    arguments: Option<mcp.JsonObject> = .None,
+    progress_token: Option<mcp.Progress.Token> = .None,
+) -> (mcp.Tool.Result, Vec<mcp.Client.Notification>) needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.call_tool(name, arguments, progress_token))?
+    let evs = c.flush()?
+    let (reply, notes) = split_reply_and_notifications(move evs, id)?
+    match move reply {
+        .ToolCall(res) => (move res, move notes),
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to tools/call" },
+    }
+}
+
+/// Invokes `resources/list`.
+pub fn Client.list_resources(
+    mut c: Client,
+    cursor: Option<str> = .None,
+) -> mcp.Page<mcp.Resource> needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.list_resources(cursor))?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .ResourcesList(page) => page,
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to resources/list" },
+    }
+}
+
+/// Invokes `resources/read` for `uri`.
+pub fn Client.read_resource(
+    mut c: Client,
+    uri: str,
+) -> Vec<mcp.Resource.Contents> needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.read_resource(uri))?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .ResourceRead(contents) => contents,
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to resources/read" },
+    }
+}
+
+/// Invokes `prompts/list`.
+pub fn Client.list_prompts(
+    mut c: Client,
+    cursor: Option<str> = .None,
+) -> mcp.Page<mcp.Prompt> needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.list_prompts(cursor))?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .PromptsList(page) => page,
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to prompts/list" },
+    }
+}
+
+/// Invokes `prompts/get` for `name`.
+pub fn Client.get_prompt(
+    mut c: Client,
+    name: str,
+    arguments: [(str, str)] = [],
+) -> mcp.Prompt.Result needs { http.Call } fails { Error } {
+    let id = map_mcp_err(try c.inner.get_prompt(name, arguments))?
+    let evs = c.flush()?
+    match expect_reply(move evs, id)? {
+        .PromptGet(res) => res,
+        .RpcError(err) => fail rpc_err(move err),
+        _ => fail Error { kind: .Protocol, message: "unexpected reply to prompts/get" },
+    }
+}
+
+priv fn map_mcp_err<T>(move res: Result<T, mcp.Error>) -> T fails { Error } {
+    match move res {
+        .Ok(v) => v,
+        .Err(mcp.Error { message, .. }) => fail Error { kind: .Protocol, message },
+    }
+}
+
+priv fn rpc_err(move err: jsonrpc.RpcError) -> Error {
+    Error { kind: .Protocol, message: "MCP RPC error ${err.code}: ${err.message}" }
+}
+
+priv fn feed_inner(mut c: Client, bytes: [u8]) -> Option<mcp.Client.Event> fails { Error } {
+    map_mcp_err(try c.inner.feed(bytes))?
+}
+
+priv fn feed_sse_bytes(
+    mut c: Client,
+    body: [u8],
+    mut events: Vec<mcp.Client.Event>,
+) fails { Error } {
+    let sse_events = parse_sse_body(body)?
+    for ev in move sse_events {
+        if !ev.id.is_empty() {
+            c.last_event_id = .Some(ev.id)
+        }
+        let trimmed = ev.data.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        if feed_inner(mut c, trimmed)? is .Some(cev) {
+            events.push(move cev)
+        }
+    }
+}
+
+priv fn split_reply_and_notifications(
+    move evs: Vec<mcp.Client.Event>,
+    target: mcp.RequestId,
+) -> (mcp.Client.Reply, Vec<mcp.Client.Notification>) fails { Error } {
+    let found: Option<mcp.Client.Reply> = .None
+    let notes: Vec<mcp.Client.Notification> = []
+    for ev in move evs {
+        match move ev {
+            .Response { id, reply } => {
+                if id == target {
+                    found = .Some(move reply)
+                }
+            }
+            .Notification(note) => notes.push(move note),
+        }
+    }
+    let .Some(reply) = move found else {
+        fail Error { kind: .Protocol, message: "no matching JSON-RPC reply received" }
+    }
+    (move reply, move notes)
+}
+
+priv fn expect_reply(
+    move evs: Vec<mcp.Client.Event>,
+    target: mcp.RequestId,
+) -> mcp.Client.Reply fails { Error } {
+    let (reply, _) = split_reply_and_notifications(move evs, target)?
+    reply
+}
+
+priv fn apply_common_headers(
+    c: Client,
+    move req: http.ClientRequest,
+) -> http.ClientRequest fails { Error } {
+    req = req.with_header(HEADER_PROTOCOL_VERSION, c.inner.protocol_version().to_str()) catch {
+        _ => fail Error { kind: .InvalidConfig, message: "invalid MCP-Protocol-Version header" },
+    }
+    if c.session_id is .Some(sid) {
+        req = req.with_header(HEADER_SESSION_ID, sid) catch {
+            _ => fail Error { kind: .InvalidConfig, message: "invalid Mcp-Session-Id header" },
+        }
+    }
+    for i in 0..c.extra_headers.len() {
+        req = req.with_header(c.extra_headers[i].0, c.extra_headers[i].1) catch {
+            _ => fail Error { kind: .InvalidConfig, message: "invalid custom HTTP header" },
+        }
+    }
+    req.with_timeout(c.timeout)
+}
+
+priv fn build_post_request(c: Client, body: str) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.post(c.endpoint)
+        .with_header("Accept", ACCEPT_STREAMABLE) catch {
+            _ => fail Error { kind: .InvalidConfig, message: "invalid Accept header" },
+        }
+    req = req.with_json_body(body)
+    apply_common_headers(c, move req)?
+}
+
+priv fn build_get_request(c: Client) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.get(c.endpoint)
+        .with_header("Accept", MIME_SSE) catch {
+            _ => fail Error { kind: .InvalidConfig, message: "invalid Accept header" },
+        }
+    if c.last_event_id is .Some(eid) {
+        req = req.with_header(HEADER_LAST_EVENT_ID, eid) catch {
+            _ => fail Error { kind: .InvalidConfig, message: "invalid Last-Event-ID header" },
+        }
+    }
+    apply_common_headers(c, move req)?
+}
+
+priv fn build_delete_request(c: Client) -> http.ClientRequest fails { Error } {
+    let req = http.ClientRequest.delete(c.endpoint)
+    apply_common_headers(c, move req)?
+}

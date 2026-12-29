@@ -30,6 +30,9 @@ pub enum Error.Kind {
     DuplicateTemplate
     DuplicatePrompt
     InvalidConfig
+    InvalidState
+    TooManyInFlight
+    ProtocolError
 }
 
 /// Host-side error raised by `Schema`, `JsonObject`, `Catalog`, `Session`, and `LineFramer`.

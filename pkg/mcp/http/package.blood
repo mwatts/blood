@@ -1,0 +1,12 @@
+/// `mcp.http`: Streamable HTTP and Server-Sent Events (SSE) MCP transport (`namespace mcp.http`)
+/// layered on `pkg/mcp` and `pkg/http`.
+Package {
+    name: "mcp.http"
+    src: "."
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "mcp" }
+        Dep { name: "jsonrpc" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

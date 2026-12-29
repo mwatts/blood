@@ -1,0 +1,1046 @@
+/// Pure, sans-I/O MCP client session state machine layered on `pkg/jsonrpc`.
+namespace mcp
+
+/// Unforgeable handle identifying one outbound MCP client request.
+@derive(Copy, Eq, Hash, Show)
+pub struct RequestId {
+    priv raw: i64
+}
+
+/// Converts a `RequestId` into its wire `jsonrpc.Id`.
+pub fn RequestId.to_rpc_id(id: RequestId) -> jsonrpc.Id {
+    jsonrpc.Id.int(id.raw)
+}
+
+/// Server capabilities advertised via `initialize` (handshake era) or `server/discover` (modern).
+@derive(Copy, Eq, Show)
+pub struct ServerCapabilities {
+    pub tools: bool = false
+    pub tools_list_changed: bool = false
+    pub resources: bool = false
+    pub resources_list_changed: bool = false
+    pub resources_subscribe: bool = false
+    pub prompts: bool = false
+    pub prompts_list_changed: bool = false
+    pub logging: bool = false
+}
+
+/// Decoded result of a handshake-era `initialize` request.
+@derive(Eq, Show)
+pub struct InitializeResult {
+    pub protocol_version: Version
+    pub capabilities: ServerCapabilities
+    pub server_info: Implementation
+    pub instructions: Option<str> = .None
+}
+
+/// Decoded result of a modern (`2026-07-28`) `server/discover` request.
+@derive(Eq, Show)
+pub struct DiscoverResult {
+    pub supported_versions: Vec<Version>
+    pub capabilities: ServerCapabilities
+    pub instructions: Option<str> = .None
+    pub server_info: Option<Implementation> = .None
+    pub ttl_ms: Option<u64> = .None
+    pub cache_scope: Option<CachePolicy.Scope> = .None
+}
+
+/// Lifecycle phase of an MCP `Client`.
+@derive(Eq, Show)
+pub enum Client.Phase {
+    Uninitialized
+    Initializing
+    Ready {
+        version: Version
+        server: Option<Implementation>
+        capabilities: ServerCapabilities
+        instructions: Option<str>
+    }
+}
+
+/// Long-lived configuration for a `Client`.
+pub struct Client.Config {
+    pub client: Implementation
+    /// Target MCP protocol revision (defaults to `Version.latest_handshake()`, `2025-11-25`).
+    /// Set to `Version.V2026_07_28` for modern stateless mode (`server/discover` + per-request `_meta`).
+    pub protocol_version: Version = Version.latest_handshake()
+    pub max_message_bytes: u64 = DEFAULT_MAX_MESSAGE_BYTES
+    pub max_in_flight: u64 = DEFAULT_MAX_IN_FLIGHT
+    /// Optional minimum log level advertised in modern `2026-07-28` request `_meta`.
+    pub log_level: Option<LogLevel> = .None
+}
+
+/// Creates a handshake-era `Client.Config` targeting `Version.latest_handshake()` (`2025-11-25`).
+pub fn Client.Config.new(move name: str, move version: str) -> Client.Config {
+    Client.Config {
+        client: Implementation { name, version },
+    }
+}
+
+/// Creates a modern (`2026-07-28`) stateless `Client.Config`.
+pub fn Client.Config.modern(move name: str, move version: str) -> Client.Config {
+    Client.Config {
+        client: Implementation { name, version },
+        protocol_version: .V2026_07_28,
+    }
+}
+
+/// Routing class of an outbound JSON-RPC message produced by `Client`.
+@derive(Copy, Eq, Show)
+pub enum Client.Outbound.Kind {
+    Request { id: RequestId }
+    Notification
+}
+
+/// One complete, compact, newline-free outbound JSON-RPC message emitted by `Client`.
+pub struct Client.Outbound {
+    pub kind: Client.Outbound.Kind
+    pub bytes: std.bytes.Bytes
+}
+
+/// Typed server-to-client notification decoded by `Client.feed`.
+@derive(Eq, Show)
+pub enum Client.Notification {
+    Progress { token: Progress.Token, progress: Progress }
+    LogMessage { level: LogLevel, logger: Option<str>, data_raw: str }
+    ListChanged { kind: ListKind }
+    Cancelled { request_id: jsonrpc.Id, reason: Option<str> }
+    Other { method: str, params_raw: Option<str> }
+}
+
+/// Typed reply correlated with a pending `Client` request.
+@derive(Eq, Show)
+pub enum Client.Reply {
+    Initialized { result: InitializeResult }
+    Discovered { result: DiscoverResult }
+    Pong
+    ToolsList { tools: Vec<Tool>, next_cursor: Option<str> }
+    ToolCall { result: Tool.Result }
+    ResourcesList { page: Page<Resource> }
+    ResourceTemplatesList { templates: Vec<Resource.Template>, next_cursor: Option<str> }
+    ResourceRead { contents: Vec<Resource.Contents> }
+    PromptsList { page: Page<Prompt> }
+    PromptGet { result: Prompt.Result }
+    LogLevelSet
+    RpcError { error: jsonrpc.RpcError }
+}
+
+/// Event yielded by `Client.feed`.
+@derive(Eq, Show)
+pub enum Client.Event {
+    Response { id: RequestId, reply: Client.Reply }
+    Notification { notification: Client.Notification }
+}
+
+@derive(Copy, Eq, Show)
+priv enum PendingRequest.Kind {
+    Initialize
+    Discover
+    Ping
+    ListTools
+    CallTool
+    ListResources
+    ListResourceTemplates
+    ReadResource
+    ListPrompts
+    GetPrompt
+    SetLogLevel
+}
+
+@derive(Copy, Eq, Show)
+priv struct PendingRequest {
+    priv id: RequestId
+    priv kind: PendingRequest.Kind
+}
+
+/// Pure, sans-I/O MCP client session state machine.
+///
+/// Builds compact, newline-free JSON-RPC 2.0 requests into its outbound queue for both
+/// handshake-era (`2025-06-18`, `2025-11-25`) and modern stateless (`2026-07-28`) servers,
+/// tracks in-flight request IDs, and decodes server responses and notifications via `feed`.
+pub struct Client {
+    priv config: Client.Config
+    priv phase: Client.Phase
+    priv next_id: i64
+    priv pending: Vec<PendingRequest>
+    priv outbound: Vec<Client.Outbound>
+}
+
+/// Validates `config` and constructs a new `Client`.
+pub fn Client.new(move config: Client.Config) -> Client fails { Error } {
+    if config.client.name.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "client name must not be empty" }
+    }
+    if config.client.version.is_empty() {
+        fail Error { kind: .InvalidConfig, message: "client version must not be empty" }
+    }
+    if config.max_message_bytes == 0 {
+        fail Error { kind: .InvalidConfig, message: "max_message_bytes must be greater than 0" }
+    }
+    if config.max_message_bytes > jsonrpc.MAX_SAFE_PAYLOAD_BYTES {
+        fail Error {
+            kind: .InvalidConfig,
+            message: "max_message_bytes exceeds jsonrpc.MAX_SAFE_PAYLOAD_BYTES",
+        }
+    }
+    if config.max_in_flight == 0 {
+        fail Error { kind: .InvalidConfig, message: "max_in_flight must be greater than 0" }
+    }
+    Client {
+        config,
+        phase: .Uninitialized,
+        next_id: 1,
+        pending: [],
+        outbound: [],
+    }
+}
+
+/// Borrows the current lifecycle phase of `c`.
+pub fn Client.phase(c: Client) -> view Client.Phase from { c } {
+    c.phase
+}
+
+/// Returns the active MCP protocol version (negotiated version once `Ready`, else configured).
+pub fn Client.protocol_version(c: Client) -> Version {
+    match c.phase {
+        .Ready { version, .. } => version,
+        .Uninitialized | .Initializing => c.config.protocol_version,
+    }
+}
+
+/// Returns the maximum accepted inbound JSON-RPC message length in bytes.
+pub fn Client.max_message_bytes(c: Client) -> u64 {
+    c.config.max_message_bytes
+}
+
+/// Returns the number of currently in-flight requests awaiting responses.
+pub fn Client.in_flight_len(c: Client) -> u64 {
+    c.pending.len()
+}
+
+/// Reports whether `c` has queued outbound JSON-RPC frames waiting to be sent.
+pub fn Client.has_outbound(c: Client) -> bool {
+    !c.outbound.is_empty()
+}
+
+/// Drains and returns all queued outbound JSON-RPC frames in FIFO order.
+pub fn Client.take_outbound(mut c: Client) -> Vec<Client.Outbound> {
+    std.mem.replace<Vec<Client.Outbound>>(mut c.outbound, [])
+}
+
+/// Queues a handshake-era `initialize` request and transitions `Uninitialized -> Initializing`.
+///
+/// Fails with `Error.Kind.InvalidState` if `c` is configured for modern (`2026-07-28`) mode
+/// (call `discover` instead) or has already started/completed initialization.
+pub fn Client.initialize(mut c: Client) -> RequestId fails { Error } {
+    if c.config.protocol_version.era() is .Modern {
+        fail Error {
+            kind: .InvalidState,
+            message: "initialize is handshake-era only; use discover for 2026-07-28",
+        }
+    }
+    if !(c.phase is .Uninitialized) {
+        fail Error {
+            kind: .InvalidState,
+            message: "client already initialized or initializing",
+        }
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut body, c.config.protocol_version.to_str())
+    body.push_str(",\"capabilities\":{},\"clientInfo\":")
+    encode_implementation_into(c.config.client, mut body)
+    body.push_byte('}')
+    let id = enqueue_client_request(mut c, .Initialize, "initialize", .Some(body.into_str_lossy()))?
+    c.phase = .Initializing
+    id
+}
+
+/// Queues a modern (`2026-07-28`) `server/discover` request.
+///
+/// Fails with `Error.Kind.InvalidState` when `c` is configured for a handshake-era version.
+pub fn Client.discover(mut c: Client) -> RequestId fails { Error } {
+    let ver = c.protocol_version()
+    if !(ver.era() is .Modern) {
+        fail Error {
+            kind: .InvalidState,
+            message: "server/discover requires a modern protocol version (2026-07-28)",
+        }
+    }
+    let params = build_params_json(c, .None, .None)
+    enqueue_client_request(mut c, .Discover, "server/discover", params)?
+}
+
+/// Queues a handshake-era `ping` request.
+pub fn Client.ping(mut c: Client) -> RequestId fails { Error } {
+    if c.protocol_version().era() is .Modern {
+        fail Error {
+            kind: .InvalidState,
+            message: "ping was removed in 2026-07-28",
+        }
+    }
+    enqueue_client_request(mut c, .Ping, "ping", .None)?
+}
+
+/// Queues a `tools/list` request with optional pagination `cursor`.
+pub fn Client.list_tools(mut c: Client, cursor: Option<str> = .None) -> RequestId fails { Error } {
+    let fields = build_cursor_fields(cursor)
+    let params = build_params_json(c, fields, .None)
+    enqueue_client_request(mut c, .ListTools, "tools/list", params)?
+}
+
+/// Queues a `tools/call` request with optional compact `JsonObject` arguments and progress token.
+pub fn Client.call_tool(
+    mut c: Client,
+    name: str,
+    arguments: Option<JsonObject> = .None,
+    progress_token: Option<Progress.Token> = .None,
+) -> RequestId fails { Error } {
+    if name.is_empty() {
+        fail Error { kind: .EmptyName, message: "tool name must not be empty" }
+    }
+    let fields = std.bytes.Bytes.new()
+    fields.push_str("\"name\":")
+    std.json.push_str(mut fields, name)
+    if arguments is .Some(obj) {
+        fields.push_str(",\"arguments\":")
+        fields.push_bytes(obj.as_bytes())
+    }
+    let params = build_params_json(c, .Some(fields.into_str_lossy()), progress_token)
+    enqueue_client_request(mut c, .CallTool, "tools/call", params)?
+}
+
+/// Encodes `arguments: T` via `std.Json` into a `JsonObject` and queues `tools/call`.
+pub fn Client.call_tool_typed<T: std.Json>(
+    mut c: Client,
+    name: str,
+    arguments: T,
+    progress_token: Option<Progress.Token> = .None,
+) -> RequestId fails { Error } {
+    let obj = JsonObject.from_typed<T>(arguments)?
+    c.call_tool(name, .Some(move obj), progress_token)?
+}
+
+/// Queues a `resources/list` request with optional pagination `cursor`.
+pub fn Client.list_resources(
+    mut c: Client,
+    cursor: Option<str> = .None,
+) -> RequestId fails { Error } {
+    let fields = build_cursor_fields(cursor)
+    let params = build_params_json(c, fields, .None)
+    enqueue_client_request(mut c, .ListResources, "resources/list", params)?
+}
+
+/// Queues a `resources/templates/list` request with optional pagination `cursor`.
+pub fn Client.list_resource_templates(
+    mut c: Client,
+    cursor: Option<str> = .None,
+) -> RequestId fails { Error } {
+    let fields = build_cursor_fields(cursor)
+    let params = build_params_json(c, fields, .None)
+    enqueue_client_request(mut c, .ListResourceTemplates, "resources/templates/list", params)?
+}
+
+/// Queues a `resources/read` request for `uri` with optional progress token.
+pub fn Client.read_resource(
+    mut c: Client,
+    uri: str,
+    progress_token: Option<Progress.Token> = .None,
+) -> RequestId fails { Error } {
+    if uri.is_empty() {
+        fail Error { kind: .EmptyName, message: "resource uri must not be empty" }
+    }
+    let fields = std.bytes.Bytes.new()
+    fields.push_str("\"uri\":")
+    std.json.push_str(mut fields, uri)
+    let params = build_params_json(c, .Some(fields.into_str_lossy()), progress_token)
+    enqueue_client_request(mut c, .ReadResource, "resources/read", params)?
+}
+
+/// Queues a `prompts/list` request with optional pagination `cursor`.
+pub fn Client.list_prompts(
+    mut c: Client,
+    cursor: Option<str> = .None,
+) -> RequestId fails { Error } {
+    let fields = build_cursor_fields(cursor)
+    let params = build_params_json(c, fields, .None)
+    enqueue_client_request(mut c, .ListPrompts, "prompts/list", params)?
+}
+
+/// Queues a `prompts/get` request for `name` with optional key/value `arguments` and progress token.
+pub fn Client.get_prompt(
+    mut c: Client,
+    name: str,
+    arguments: [(str, str)] = [],
+    progress_token: Option<Progress.Token> = .None,
+) -> RequestId fails { Error } {
+    if name.is_empty() {
+        fail Error { kind: .EmptyName, message: "prompt name must not be empty" }
+    }
+    let fields = std.bytes.Bytes.new()
+    fields.push_str("\"name\":")
+    std.json.push_str(mut fields, name)
+    if !arguments.is_empty() {
+        fields.push_str(",\"arguments\":{")
+        for i in 0..arguments.len() {
+            if i > 0 { fields.push_byte(',') }
+            std.json.push_str(mut fields, arguments[i].0)
+            fields.push_byte(':')
+            std.json.push_str(mut fields, arguments[i].1)
+        }
+        fields.push_byte('}')
+    }
+    let params = build_params_json(c, .Some(fields.into_str_lossy()), progress_token)
+    enqueue_client_request(mut c, .GetPrompt, "prompts/get", params)?
+}
+
+/// Queues a handshake-era `logging/setLevel` request.
+pub fn Client.set_log_level(mut c: Client, level: LogLevel) -> RequestId fails { Error } {
+    if c.protocol_version().era() is .Modern {
+        fail Error {
+            kind: .InvalidState,
+            message: "logging/setLevel was removed in 2026-07-28; configure Client.Config.log_level",
+        }
+    }
+    let fields = std.bytes.Bytes.new()
+    fields.push_str("\"level\":")
+    std.json.push_str(mut fields, level.to_str())
+    let params = build_params_json(c, .Some(fields.into_str_lossy()), .None)
+    enqueue_client_request(mut c, .SetLogLevel, "logging/setLevel", params)?
+}
+
+/// Queues a `notifications/cancelled` notification for `id` and drops `id` from the pending table
+/// if still in flight. Returns `true` if `id` was pending.
+pub fn Client.cancel(mut c: Client, id: RequestId, reason: Option<str> = .None) -> bool {
+    let was_pending = take_pending_request(mut c, id) is .Some(_)
+    let params = std.bytes.Bytes.new()
+    params.push_str("{\"requestId\":")
+    params.push_i64(id.raw)
+    if reason is .Some(text) {
+        push_str_field(mut params, "reason", text)
+    }
+    params.push_byte('}')
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":")
+    out.push_bytes(params.view_of())
+    out.push_byte('}')
+    c.outbound.push(Client.Outbound { kind: .Notification, bytes: move out })
+    was_pending
+}
+
+/// Feeds one complete inbound JSON-RPC message frame (response or notification) from the server.
+///
+/// Correlates response IDs against in-flight requests, automatically queues
+/// `notifications/initialized` upon receiving a valid `initialize` reply, and decodes typed
+/// replies and notifications. Fails with `Error.Kind.ProtocolError` on malformed frames,
+/// oversized payloads, unknown response IDs, or invalid MCP result shapes.
+pub fn Client.feed(mut c: Client, bytes: [u8]) -> Option<Client.Event> fails { Error } {
+    if bytes.len() > c.config.max_message_bytes {
+        fail Error {
+            kind: .ProtocolError,
+            message: "inbound MCP message exceeds max_message_bytes",
+        }
+    }
+    let _ = std.json.Doc.parse_bytes_with(bytes, strict_parse_options()) catch {
+        _ => fail Error { kind: .ProtocolError, message: "invalid UTF-8 or JSON syntax" },
+    }
+    let opts = jsonrpc.Options.default().with_max_payload_bytes(c.config.max_message_bytes)
+    let msg = jsonrpc.parse_message_bytes_with(bytes, opts) catch {
+        err => fail Error { kind: .ProtocolError, message: "invalid JSON-RPC message: ${err.message}" },
+    }
+    match move msg {
+        .Response(resp) => .Some(handle_client_response(mut c, move resp)?),
+        .Notification(note) => .Some(.Notification(decode_client_notification(move note)?)),
+        .Request(req) => fail Error {
+            kind: .ProtocolError,
+            message: "unexpected server-to-client request: ${req.method}",
+        },
+    }
+}
+
+priv fn enqueue_client_request(
+    mut c: Client,
+    kind: PendingRequest.Kind,
+    method: str,
+    params_json: Option<str>,
+) -> RequestId fails { Error } {
+    if c.pending.len() >= c.config.max_in_flight {
+        fail Error {
+            kind: .TooManyInFlight,
+            message: "too many in-flight MCP client requests",
+        }
+    }
+    let id = RequestId { raw: c.next_id }
+    c.next_id += 1
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_request_raw_into(id.to_rpc_id(), method, params_json, mut out) catch {
+        err => fail Error { kind: .ProtocolError, message: err.message },
+    }
+    c.pending.push(PendingRequest { id, kind })
+    c.outbound.push(Client.Outbound { kind: .Request(id), bytes: move out })
+    id
+}
+
+priv fn build_cursor_fields(cursor: Option<str>) -> Option<str> {
+    let .Some(cur) = cursor else { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"cursor\":")
+    std.json.push_str(mut out, cur)
+    .Some(out.into_str_lossy())
+}
+
+priv fn build_params_json(
+    c: Client,
+    fields: Option<str>,
+    progress_token: Option<Progress.Token>,
+) -> Option<str> {
+    let ver = c.protocol_version()
+    let is_modern = ver.era() is .Modern
+    let has_meta = is_modern || progress_token is .Some(_)
+    if fields is .None && !has_meta {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let need_comma = false
+    if fields is .Some(raw) {
+        out.push_str(raw)
+        need_comma = true
+    }
+    if has_meta {
+        if need_comma { out.push_byte(',') }
+        out.push_str("\"_meta\":{")
+        let meta_comma = false
+        if is_modern {
+            std.json.push_str(mut out, META_PROTOCOL_VERSION)
+            out.push_byte(':')
+            std.json.push_str(mut out, ver.to_str())
+            out.push_byte(',')
+            std.json.push_str(mut out, META_CLIENT_CAPABILITIES)
+            out.push_str(":{},")
+            std.json.push_str(mut out, META_CLIENT_INFO)
+            out.push_byte(':')
+            encode_implementation_into(c.config.client, mut out)
+            meta_comma = true
+            if c.config.log_level is .Some(lv) {
+                out.push_byte(',')
+                std.json.push_str(mut out, META_LOG_LEVEL)
+                out.push_byte(':')
+                std.json.push_str(mut out, lv.to_str())
+            }
+        }
+        if progress_token is .Some(tok) {
+            if meta_comma { out.push_byte(',') }
+            out.push_str("\"progressToken\":")
+            match tok {
+                .Int(v) => out.push_i64(v),
+                .Str(v) => std.json.push_str(mut out, v),
+            }
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+    .Some(out.into_str_lossy())
+}
+
+priv fn take_pending_request(mut c: Client, id: RequestId) -> Option<PendingRequest> {
+    for i in 0..c.pending.len() {
+        if c.pending[i].id == id {
+            let .Ok(req) = try c.pending.swap_remove(i) else { return .None }
+            return .Some(req)
+        }
+    }
+    .None
+}
+
+priv fn handle_client_response(
+    mut c: Client,
+    move resp: jsonrpc.Response,
+) -> Client.Event fails { Error } {
+    let .Some(raw_id) = resp.id.as_i64() else {
+        fail Error { kind: .ProtocolError, message: "response id does not match any pending request" }
+    }
+    let req_id = RequestId { raw: raw_id }
+    let .Some(pending) = take_pending_request(mut c, req_id) else {
+        fail Error { kind: .ProtocolError, message: "unknown or duplicate response id: $raw_id" }
+    }
+    match move resp.outcome {
+        .Error(error) => {
+            if pending.kind is .Initialize && c.phase is .Initializing {
+                c.phase = .Uninitialized
+            }
+            .Response { id: req_id, reply: .RpcError(move error) }
+        }
+        .Result(raw) => {
+            let reply = decode_client_reply(mut c, pending.kind, raw)?
+            .Response { id: req_id, reply: move reply }
+        }
+    }
+}
+
+priv fn decode_client_reply(
+    mut c: Client,
+    kind: PendingRequest.Kind,
+    raw: str,
+) -> Client.Reply fails { Error } {
+    let doc = std.json.Doc.parse_bytes_with(raw, strict_parse_options()) catch {
+        _ => fail Error { kind: .ProtocolError, message: "invalid JSON in response result" },
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail Error { kind: .ProtocolError, message: "MCP response result must be a JSON object" }
+    }
+    match kind {
+        .Initialize => {
+            let res = decode_initialize_result(root)?
+            c.phase = .Ready {
+                version: res.protocol_version,
+                server: .Some(res.server_info.clone()),
+                capabilities: res.capabilities,
+                instructions: res.instructions.clone(),
+            }
+            let note = std.bytes.Bytes.new()
+            jsonrpc.encode_notification_no_params_into("notifications/initialized", mut note)
+            c.outbound.push(Client.Outbound { kind: .Notification, bytes: move note })
+            .Initialized(move res)
+        }
+        .Discover => {
+            let res = decode_discover_result(root)?
+            c.phase = .Ready {
+                version: c.config.protocol_version,
+                server: res.server_info.clone(),
+                capabilities: res.capabilities,
+                instructions: res.instructions.clone(),
+            }
+            .Discovered(move res)
+        }
+        .Ping => .Pong,
+        .ListTools => {
+            let (tools, next_cursor) = decode_tools_list(root)?
+            .ToolsList { tools: move tools, next_cursor }
+        }
+        .CallTool => .ToolCall(decode_tool_result(root)?),
+        .ListResources => .ResourcesList(decode_resources_page(root)?),
+        .ListResourceTemplates => {
+            let (templates, next_cursor) = decode_templates_list(root)?
+            .ResourceTemplatesList { templates: move templates, next_cursor }
+        }
+        .ReadResource => .ResourceRead(decode_resource_contents_list(root)?),
+        .ListPrompts => .PromptsList(decode_prompts_page(root)?),
+        .GetPrompt => .PromptGet(decode_prompt_result(root)?),
+        .SetLogLevel => .LogLevelSet,
+    }
+}
+
+priv fn proto_err(move message: str) -> Error {
+    Error { kind: .ProtocolError, message }
+}
+
+priv fn decode_optional_str(node: std.json.DocNode, field: str) -> Option<str> fails { Error } {
+    match node.get(field) {
+        .Some(v) => {
+            if v.is_null() { return .None }
+            let .Some(s) = v.as_str() else {
+                fail proto_err("$field must be a string")
+            }
+            .Some(s)
+        }
+        .None => .None,
+    }
+}
+
+priv fn decode_required_str(node: std.json.DocNode, field: str) -> str fails { Error } {
+    let .Some(v) = node.get(field) else { fail proto_err("missing $field") }
+    let .Some(s) = v.as_str() else { fail proto_err("$field must be a string") }
+    s
+}
+
+priv fn decode_server_capabilities(node: std.json.DocNode) -> ServerCapabilities fails { Error } {
+    if !node.is_object() {
+        fail proto_err("capabilities must be a JSON object")
+    }
+    let caps = ServerCapabilities {}
+    if node.get("tools") is .Some(t) {
+        if !t.is_object() { fail proto_err("capabilities.tools must be an object") }
+        caps.tools = true
+        if t.get("listChanged") is .Some(lc) && lc.as_bool() == .Some(true) {
+            caps.tools_list_changed = true
+        }
+    }
+    if node.get("resources") is .Some(r) {
+        if !r.is_object() { fail proto_err("capabilities.resources must be an object") }
+        caps.resources = true
+        if r.get("listChanged") is .Some(lc) && lc.as_bool() == .Some(true) {
+            caps.resources_list_changed = true
+        }
+        if r.get("subscribe") is .Some(sub) && sub.as_bool() == .Some(true) {
+            caps.resources_subscribe = true
+        }
+    }
+    if node.get("prompts") is .Some(p) {
+        if !p.is_object() { fail proto_err("capabilities.prompts must be an object") }
+        caps.prompts = true
+        if p.get("listChanged") is .Some(lc) && lc.as_bool() == .Some(true) {
+            caps.prompts_list_changed = true
+        }
+    }
+    if node.get("logging") is .Some(l) {
+        if !l.is_object() { fail proto_err("capabilities.logging must be an object") }
+        caps.logging = true
+    }
+    caps
+}
+
+priv fn decode_initialize_result(root: std.json.DocNode) -> InitializeResult fails { Error } {
+    let ver_raw = decode_required_str(root, "protocolVersion")?
+    let .Some(protocol_version) = Version.parse(ver_raw) else {
+        fail proto_err("unsupported server protocolVersion: $ver_raw")
+    }
+    let .Some(caps_node) = root.get("capabilities") else {
+        fail proto_err("missing capabilities")
+    }
+    let capabilities = decode_server_capabilities(caps_node)?
+    let .Some(srv_node) = root.get("serverInfo") else {
+        fail proto_err("missing serverInfo")
+    }
+    let server_info = match parse_implementation(srv_node, "serverInfo") {
+        .Ok(info) => info,
+        .Err(msg) => fail proto_err(msg),
+    }
+    let instructions = decode_optional_str(root, "instructions")?
+    InitializeResult { protocol_version, capabilities, server_info, instructions }
+}
+
+priv fn decode_discover_result(root: std.json.DocNode) -> DiscoverResult fails { Error } {
+    let .Some(vers_node) = root.get("supportedVersions") else {
+        fail proto_err("missing supportedVersions")
+    }
+    if !vers_node.is_array() {
+        fail proto_err("supportedVersions must be an array")
+    }
+    let supported_versions: Vec<Version> = []
+    let it = vers_node.elems()
+    while it.next(vers_node) is .Some(vnode) {
+        let .Some(vs) = vnode.as_str() else {
+            fail proto_err("supportedVersions entries must be strings")
+        }
+        if Version.parse(vs) is .Some(v) {
+            supported_versions.push(v)
+        }
+    }
+    let .Some(caps_node) = root.get("capabilities") else {
+        fail proto_err("missing capabilities")
+    }
+    let capabilities = decode_server_capabilities(caps_node)?
+    let instructions = decode_optional_str(root, "instructions")?
+    let server_info: Option<Implementation> = match root.get("_meta") {
+        .Some(meta) => match meta.get(META_SERVER_INFO) {
+            .Some(sn) => match parse_implementation(sn, "serverInfo") {
+                .Ok(info) => .Some(info),
+                .Err(msg) => fail proto_err(msg),
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let ttl_ms: Option<u64> = match root.get("ttlMs") {
+        .Some(tn) => match tn.as_u64() {
+            .Some(n) => .Some(n),
+            .None => fail proto_err("ttlMs must be an unsigned integer"),
+        },
+        .None => .None,
+    }
+    let cache_scope: Option<CachePolicy.Scope> = match decode_optional_str(root, "cacheScope")? {
+        .Some("private") => .Some(.Private),
+        .Some("public") => .Some(.Public),
+        .Some(other) => fail proto_err("unknown cacheScope: $other"),
+        .None => .None,
+    }
+    DiscoverResult {
+        supported_versions,
+        capabilities,
+        instructions,
+        server_info,
+        ttl_ms,
+        cache_scope,
+    }
+}
+
+priv fn decode_tools_list(root: std.json.DocNode) -> (Vec<Tool>, Option<str>) fails { Error } {
+    let .Some(arr) = root.get("tools") else { fail proto_err("missing tools array") }
+    if !arr.is_array() { fail proto_err("tools must be an array") }
+    let tools: Vec<Tool> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(tnode) {
+        if !tnode.is_object() { fail proto_err("tool entry must be an object") }
+        let name = decode_required_str(tnode, "name")?
+        let title = decode_optional_str(tnode, "title")?
+        let description = decode_optional_str(tnode, "description")?
+        let .Some(in_node) = tnode.get("inputSchema") else {
+            fail proto_err("tool missing inputSchema")
+        }
+        let input_schema = Schema.parse(std.bytes.to_str(in_node.raw_bytes()) catch {
+            _ => fail proto_err("invalid inputSchema UTF-8"),
+        })?
+        let output_schema: Option<Schema> = match tnode.get("outputSchema") {
+            .Some(out_node) => {
+                let raw = std.bytes.to_str(out_node.raw_bytes()) catch {
+                    _ => fail proto_err("invalid outputSchema UTF-8"),
+                }
+                .Some(Schema.parse(raw)?)
+            }
+            .None => .None,
+        }
+        let annotations: Option<Tool.Annotations> = match tnode.get("annotations") {
+            .Some(ann_node) => {
+                let ann = std.json.decode_bytes<Tool.Annotations>(ann_node.raw_bytes()) catch {
+                    _ => fail proto_err("invalid tool annotations"),
+                }
+                .Some(move ann)
+            }
+            .None => .None,
+        }
+        tools.push(Tool { name, title, description, input_schema, output_schema, annotations })
+    }
+    let next_cursor = decode_optional_str(root, "nextCursor")?
+    (move tools, next_cursor)
+}
+
+priv fn decode_resource_contents(node: std.json.DocNode) -> Resource.Contents fails { Error } {
+    if !node.is_object() { fail proto_err("resource contents entry must be an object") }
+    let uri = decode_required_str(node, "uri")?
+    let mime_type = decode_optional_str(node, "mimeType")?
+    if node.get("text") is .Some(tn) {
+        let .Some(text) = tn.as_str() else { fail proto_err("resource text must be a string") }
+        return .Text { uri, mime_type, text }
+    }
+    if node.get("blob") is .Some(bn) {
+        let .Some(blob_base64) = bn.as_str() else { fail proto_err("resource blob must be a string") }
+        return .Blob { uri, mime_type, blob_base64 }
+    }
+    fail proto_err("resource contents missing text or blob")
+}
+
+priv fn decode_content(node: std.json.DocNode) -> Content fails { Error } {
+    if !node.is_object() { fail proto_err("content block must be an object") }
+    let kind = decode_required_str(node, "type")?
+    match kind {
+        "text" => .Text(decode_required_str(node, "text")?),
+        "image" => .Image {
+            data_base64: decode_required_str(node, "data")?,
+            mime_type: decode_required_str(node, "mimeType")?,
+        },
+        "audio" => .Audio {
+            data_base64: decode_required_str(node, "data")?,
+            mime_type: decode_required_str(node, "mimeType")?,
+        },
+        "resource" => {
+            let .Some(res_node) = node.get("resource") else {
+                fail proto_err("resource content missing resource object")
+            }
+            .Resource(decode_resource_contents(res_node)?)
+        },
+        "resource_link" => .ResourceLink {
+            uri: decode_required_str(node, "uri")?,
+            name: decode_required_str(node, "name")?,
+            description: decode_optional_str(node, "description")?,
+            mime_type: decode_optional_str(node, "mimeType")?,
+        },
+        _ => fail proto_err("unknown content block type: $kind"),
+    }
+}
+
+priv fn decode_tool_result(root: std.json.DocNode) -> Tool.Result fails { Error } {
+    let .Some(arr) = root.get("content") else { fail proto_err("tools/call result missing content") }
+    if !arr.is_array() { fail proto_err("tools/call content must be an array") }
+    let content: Vec<Content> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(cnode) {
+        content.push(decode_content(cnode)?)
+    }
+    let structured: Option<JsonObject> = match root.get("structuredContent") {
+        .Some(sc) => {
+            let raw = std.bytes.to_str(sc.raw_bytes()) catch {
+                _ => fail proto_err("invalid structuredContent UTF-8"),
+            }
+            .Some(JsonObject.parse(raw)?)
+        }
+        .None => .None,
+    }
+    let status: Tool.Status = match root.get("isError") {
+        .Some(flag) => if flag.as_bool() == .Some(true) { .Error } else { .Ok },
+        .None => .Ok,
+    }
+    Tool.Result { content, structured, status }
+}
+
+priv fn decode_resources_page(root: std.json.DocNode) -> Page<Resource> fails { Error } {
+    let .Some(arr) = root.get("resources") else { fail proto_err("missing resources array") }
+    if !arr.is_array() { fail proto_err("resources must be an array") }
+    let items: Vec<Resource> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(rnode) {
+        let item = std.json.decode_bytes<Resource>(rnode.raw_bytes()) catch {
+            _ => fail proto_err("invalid resource entry"),
+        }
+        items.push(move item)
+    }
+    let next_cursor = decode_optional_str(root, "nextCursor")?
+    Page { items, next_cursor }
+}
+
+priv fn decode_templates_list(
+    root: std.json.DocNode,
+) -> (Vec<Resource.Template>, Option<str>) fails { Error } {
+    let .Some(arr) = root.get("resourceTemplates") else {
+        fail proto_err("missing resourceTemplates array")
+    }
+    if !arr.is_array() { fail proto_err("resourceTemplates must be an array") }
+    let items: Vec<Resource.Template> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(tnode) {
+        let item = std.json.decode_bytes<Resource.Template>(tnode.raw_bytes()) catch {
+            _ => fail proto_err("invalid resourceTemplate entry"),
+        }
+        items.push(move item)
+    }
+    let next_cursor = decode_optional_str(root, "nextCursor")?
+    (move items, next_cursor)
+}
+
+priv fn decode_resource_contents_list(
+    root: std.json.DocNode,
+) -> Vec<Resource.Contents> fails { Error } {
+    let .Some(arr) = root.get("contents") else { fail proto_err("missing contents array") }
+    if !arr.is_array() { fail proto_err("contents must be an array") }
+    let items: Vec<Resource.Contents> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(cnode) {
+        items.push(decode_resource_contents(cnode)?)
+    }
+    items
+}
+
+priv fn decode_prompts_page(root: std.json.DocNode) -> Page<Prompt> fails { Error } {
+    let .Some(arr) = root.get("prompts") else { fail proto_err("missing prompts array") }
+    if !arr.is_array() { fail proto_err("prompts must be an array") }
+    let items: Vec<Prompt> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(pnode) {
+        let item = std.json.decode_bytes<Prompt>(pnode.raw_bytes()) catch {
+            _ => fail proto_err("invalid prompt entry"),
+        }
+        items.push(move item)
+    }
+    let next_cursor = decode_optional_str(root, "nextCursor")?
+    Page { items, next_cursor }
+}
+
+priv fn decode_prompt_result(root: std.json.DocNode) -> Prompt.Result fails { Error } {
+    let description = decode_optional_str(root, "description")?
+    let .Some(arr) = root.get("messages") else { fail proto_err("prompts/get missing messages") }
+    if !arr.is_array() { fail proto_err("prompts/get messages must be an array") }
+    let messages: Vec<Prompt.Message> = []
+    let it = arr.elems()
+    while it.next(arr) is .Some(mnode) {
+        if !mnode.is_object() { fail proto_err("prompt message must be an object") }
+        let role_raw = decode_required_str(mnode, "role")?
+        let role: Role = match role_raw {
+            "user" => .User,
+            "assistant" => .Assistant,
+            _ => fail proto_err("unknown prompt role: $role_raw"),
+        }
+        let .Some(cnode) = mnode.get("content") else {
+            fail proto_err("prompt message missing content")
+        }
+        let content = decode_content(cnode)?
+        messages.push(Prompt.Message { role, content })
+    }
+    Prompt.Result { description, messages }
+}
+
+priv fn decode_client_notification(
+    move note: jsonrpc.Notification,
+) -> Client.Notification fails { Error } {
+    match note.method {
+        "notifications/tools/list_changed" => .ListChanged(.Tools),
+        "notifications/resources/list_changed" => .ListChanged(.Resources),
+        "notifications/prompts/list_changed" => .ListChanged(.Prompts),
+        "notifications/progress" => {
+            let .Some(raw) = note.params else {
+                fail proto_err("notifications/progress missing params")
+            }
+            let doc = std.json.Doc.parse_bytes_with(raw, strict_parse_options()) catch {
+                _ => fail proto_err("invalid progress notification params"),
+            }
+            let root = doc.root()
+            let .Some(tok_node) = root.get("progressToken") else {
+                fail proto_err("notifications/progress missing progressToken")
+            }
+            let token: Progress.Token = if tok_node.as_i64() is .Some(n) {
+                .Int(n)
+            } else if tok_node.as_str() is .Some(s) {
+                .Str(s)
+            } else {
+                fail proto_err("progressToken must be an integer or string")
+            }
+            let .Some(pnode) = root.get("progress") else {
+                fail proto_err("notifications/progress missing progress")
+            }
+            let .Some(progress_val) = pnode.as_f64() else {
+                fail proto_err("progress must be a number")
+            }
+            let total: Option<f64> = match root.get("total") {
+                .Some(tn) => match tn.as_f64() {
+                    .Some(t) => .Some(t),
+                    .None => fail proto_err("progress total must be a number"),
+                },
+                .None => .None,
+            }
+            let message = decode_optional_str(root, "message")?
+            .Progress {
+                token,
+                progress: Progress { progress: progress_val, total, message },
+            }
+        }
+        "notifications/message" => {
+            let .Some(raw) = note.params else {
+                fail proto_err("notifications/message missing params")
+            }
+            let doc = std.json.Doc.parse_bytes_with(raw, strict_parse_options()) catch {
+                _ => fail proto_err("invalid log notification params"),
+            }
+            let root = doc.root()
+            let level_raw = decode_required_str(root, "level")?
+            let .Some(level) = LogLevel.parse(level_raw) else {
+                fail proto_err("unknown log level: $level_raw")
+            }
+            let logger = decode_optional_str(root, "logger")?
+            let .Some(dnode) = root.get("data") else {
+                fail proto_err("notifications/message missing data")
+            }
+            let data_raw = compact_json_bytes(dnode.raw_bytes()) catch {
+                _ => fail proto_err("invalid log notification data"),
+            }
+            .LogMessage { level, logger, data_raw }
+        }
+        "notifications/cancelled" => {
+            let .Some(raw) = note.params else {
+                fail proto_err("notifications/cancelled missing params")
+            }
+            let doc = std.json.Doc.parse_bytes_with(raw, strict_parse_options()) catch {
+                _ => fail proto_err("invalid cancelled notification params"),
+            }
+            let root = doc.root()
+            let .Some(id_node) = root.get("requestId") else {
+                fail proto_err("notifications/cancelled missing requestId")
+            }
+            let request_id = jsonrpc.parse_id_bytes(id_node.raw_bytes()) catch {
+                _ => fail proto_err("invalid cancelled requestId"),
+            }
+            let reason = decode_optional_str(root, "reason")?
+            .Cancelled { request_id, reason }
+        }
+        _ => .Other { method: note.method, params_raw: note.params },
+    }
+}

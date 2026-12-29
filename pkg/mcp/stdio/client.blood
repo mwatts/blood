@@ -1,0 +1,217 @@
+/// Bounded newline-delimited JSON-RPC stdio client runner for `mcp.Client`.
+namespace mcp.stdio
+
+/// Drives an `mcp.Client` over `std.sys.Stdio` using newline-delimited JSON-RPC.
+///
+/// Mirrors `Runner` for the client side: never writes to stderr, rejects outbound frames
+/// containing embedded CR or LF before writing, uses `client.max_message_bytes()` as the single
+/// inbound line-length limit, and reports `StopReason.BrokenPipe` via
+/// `std.sys.Stdio.write_out_no_sigpipe`.
+pub struct ClientRunner {
+    priv framer: Option<mcp.LineFramer>
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv line_buf: std.bytes.Bytes
+    priv write_buf: std.bytes.Bytes
+    priv pending_out: std.VecDeque<mcp.Client.Outbound>
+    priv pending_state: PendingState
+    priv stop: StopReason
+    priv config: Config
+}
+
+/// Creates a `ClientRunner` with `config` (defaults to `Config {}`).
+pub fn ClientRunner.new(config: Config = Config {}) -> ClientRunner {
+    ClientRunner {
+        framer: .None,
+        read_buf: std.bytes.Bytes.new(),
+        read_pos: 0,
+        line_buf: std.bytes.Bytes.new(),
+        write_buf: std.bytes.Bytes.new(),
+        pending_out: std.VecDeque.new<mcp.Client.Outbound>(),
+        pending_state: .Clean,
+        stop: .Running,
+        config,
+    }
+}
+
+/// Returns why the client runner stopped, or `StopReason.Running` while active.
+pub fn ClientRunner.stop_reason(r: ClientRunner) -> StopReason {
+    r.stop
+}
+
+/// Flushes all queued outbound frames from `ClientRunner` and `client` to stdout, each
+/// terminated by `\n`. Returns `false` and records `StopReason.BrokenPipe` on broken pipe.
+pub fn ClientRunner.flush(
+    mut r: ClientRunner,
+    mut client: mcp.Client,
+) -> bool needs { std.sys.Stdio } fails { Error } {
+    if r.stop is .BrokenPipe {
+        return false
+    }
+    if r.pending_state is .HasNewline {
+        fail embedded_newline_error()
+    }
+    if client.has_outbound() {
+        enqueue_client_frames(mut r, client.take_outbound())?
+    }
+    if r.pending_out.is_empty() {
+        return true
+    }
+    if !write_client_frames(mut r)? {
+        r.pending_out = std.VecDeque.new<mcp.Client.Outbound>()
+        r.pending_state = .Clean
+        r.stop = .BrokenPipe
+        return false
+    }
+    true
+}
+
+/// Flushes queued outbound frames, then reads and feeds stdin until the next `mcp.Client.Event`,
+/// EOF, or broken pipe.
+pub fn ClientRunner.next(
+    mut r: ClientRunner,
+    mut client: mcp.Client,
+) -> Option<mcp.Client.Event> needs { std.sys.Stdio } fails { Error, mcp.Error } {
+    if r.config.read_chunk_bytes == 0 {
+        fail Error { kind: .InvalidConfig, message: "read_chunk_bytes must be greater than 0" }
+    }
+    let framer = take_client_framer(mut r, client.max_message_bytes())?
+    let result = run_client_until_event(mut r, mut framer, mut client) catch {
+        err => {
+            r.framer = .Some(move framer)
+            fail err
+        }
+    }
+    r.framer = .Some(move framer)
+    result
+}
+
+priv fn take_client_framer(mut r: ClientRunner, max_line_bytes: u64) -> mcp.LineFramer fails { Error } {
+    let existing = std.mem.replace<Option<mcp.LineFramer>>(mut r.framer, .None)
+    if move existing is .Some(f) {
+        if f.max_line_bytes() == max_line_bytes {
+            return f
+        }
+    }
+    mcp.LineFramer.new(max_line_bytes) catch {
+        mcp.Error { message, .. } => fail Error { kind: .InvalidConfig, message },
+    }
+}
+
+priv fn run_client_until_event(
+    mut r: ClientRunner,
+    mut framer: mcp.LineFramer,
+    mut client: mcp.Client,
+) -> Option<mcp.Client.Event> needs { std.sys.Stdio } fails { Error, mcp.Error } {
+    loop {
+        if !r.flush(mut client)? {
+            return .None
+        }
+        if !(r.stop is .Running) {
+            return .None
+        }
+        if r.read_pos < r.read_buf.len() {
+            let step = framer.feed(
+                r.read_buf.view_range(r.read_pos, r.read_buf.len()),
+                mut r.line_buf,
+            )
+            match step {
+                .Line(consumed) => {
+                    advance_client_read_buf(mut r, consumed)
+                    if client.feed(r.line_buf.view_of())? is .Some(event) {
+                        if !r.flush(mut client)? {
+                            return .None
+                        }
+                        return .Some(event)
+                    }
+                    continue
+                }
+                .TooLong(consumed) => {
+                    advance_client_read_buf(mut r, consumed)
+                    fail mcp.Error {
+                        kind: .ProtocolError,
+                        message: "inbound MCP server line exceeds max_message_bytes",
+                    }
+                }
+                .NeedMore => {
+                    r.read_buf.clear()
+                    r.read_pos = 0
+                }
+            }
+        }
+        r.read_buf.clear()
+        r.read_pos = 0
+        let n = std.sys.Stdio.read_in_max(mut r.read_buf, r.config.read_chunk_bytes) catch {
+            std.sys.IoError { kind, path } => {
+                fail Error { kind: .Io, message: "${path}: ${kind.message()}" }
+            }
+        }
+        if n == 0 {
+            r.stop = .Eof
+            match framer.finish_into(mut r.line_buf) {
+                .Line => {
+                    let event = client.feed(r.line_buf.view_of())?
+                    if !r.flush(mut client)? {
+                        return .None
+                    }
+                    return event
+                }
+                .TooLong => {
+                    fail mcp.Error {
+                        kind: .ProtocolError,
+                        message: "inbound MCP server line exceeds max_message_bytes",
+                    }
+                }
+                .Empty => return .None,
+            }
+        }
+    }
+}
+
+priv fn advance_client_read_buf(mut r: ClientRunner, consumed: u64) {
+    r.read_pos += consumed
+    if r.read_pos >= r.read_buf.len() {
+        r.read_buf.clear()
+        r.read_pos = 0
+    }
+}
+
+priv fn enqueue_client_frames(
+    mut r: ClientRunner,
+    move frames: Vec<mcp.Client.Outbound>,
+) fails { Error } {
+    for frame in move frames {
+        if r.pending_state is .Clean && has_embedded_newline(frame.bytes.view_of()) {
+            r.pending_state = .HasNewline
+        }
+        r.pending_out.push_back(move frame)
+    }
+    if r.pending_state is .HasNewline {
+        fail embedded_newline_error()
+    }
+}
+
+priv fn write_client_frames(mut r: ClientRunner) -> bool needs { std.sys.Stdio } fails { Error } {
+    if r.pending_state is .HasNewline {
+        fail embedded_newline_error()
+    }
+    while !r.pending_out.is_empty() {
+        if r.pending_out.front() is .Some(frame) {
+            let bytes = frame.bytes.view_of()
+            r.write_buf.clear()
+            r.write_buf.reserve(bytes.len() + 1)
+            r.write_buf.push_bytes(bytes)
+            r.write_buf.push_byte('\n')
+        }
+        std.sys.Stdio.write_out_no_sigpipe(r.write_buf.view_of()) catch {
+            std.sys.IoError { kind, path } => {
+                if kind is .BrokenPipe {
+                    return false
+                }
+                fail Error { kind: .Io, message: "${path}: ${kind.message()}" }
+            }
+        }
+        let _ = r.pending_out.pop_front()
+    }
+    true
+}

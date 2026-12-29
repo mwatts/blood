@@ -1,0 +1,155 @@
+/// Streamable HTTP and Server-Sent Events (SSE) wire conventions for MCP (`namespace mcp.http`).
+namespace mcp.http
+
+/// HTTP header carrying the server-assigned MCP session identifier.
+pub const HEADER_SESSION_ID: str = "Mcp-Session-Id"
+
+/// HTTP header carrying the negotiated or active MCP protocol version.
+pub const HEADER_PROTOCOL_VERSION: str = "MCP-Protocol-Version"
+
+/// HTTP header carrying the last received SSE event identifier on `GET` resume.
+pub const HEADER_LAST_EVENT_ID: str = "Last-Event-ID"
+
+/// JSON media type for single JSON-RPC replies.
+pub const MIME_JSON: str = "application/json"
+
+/// Server-Sent Events media type for streaming JSON-RPC responses and notifications.
+pub const MIME_SSE: str = "text/event-stream"
+
+/// Canonical `Accept` header sent on MCP Streamable HTTP `POST` requests.
+pub const ACCEPT_STREAMABLE: str = "application/json, text/event-stream"
+
+/// Category of an `mcp.http.Error`.
+@derive(Copy, Eq, Show)
+pub enum Error.Kind {
+    InvalidConfig
+    HttpTransport
+    UnexpectedStatus
+    InvalidContentType
+    InvalidSse
+    Protocol
+    SessionNotFound
+}
+
+/// Transport or protocol error raised by `mcp.http` client or server helpers.
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: Error.Kind
+    pub status: u16 = 0
+    pub message: str
+}
+
+/// Policy controlling HTTP `Origin` header validation (DNS-rebinding defense).
+@derive(Eq, Show)
+pub enum OriginPolicy {
+    /// Allows requests with no `Origin` header, or `Origin` referencing `localhost`, `127.0.0.1`,
+    /// or `[::1]` on `http://` or `https://`.
+    AllowLocalhost
+    /// Allows requests with no `Origin` header, or `Origin` matching an explicit allow-list entry.
+    AllowList { origins: Vec<str> }
+    /// Allows any `Origin` value (use only behind an authenticated gateway).
+    AllowAny
+}
+
+/// Controls how the Streamable HTTP server formats `POST` responses containing outbound frames.
+@derive(Copy, Eq, Show)
+pub enum ResponseMode {
+    /// Emits `application/json` when a `POST` produces one immediate/final reply and `text/event-stream`
+    /// when multiple frames (such as progress or log notifications plus a reply) are produced or
+    /// when the client requests only `text/event-stream`.
+    Auto
+    /// Always emits `application/json` when a single reply is produced (falls back to SSE for
+    /// multi-frame outputs).
+    Json
+    /// Always emits `text/event-stream` (SSE) when the client accepts it.
+    Sse
+}
+
+/// Controls whether the Streamable HTTP server assigns and enforces `Mcp-Session-Id`.
+@derive(Copy, Eq, Show)
+pub enum SessionMode {
+    /// Assigns `Mcp-Session-Id` on `initialize` and requires it on subsequent requests until `DELETE`.
+    Stateful
+    /// Does not assign or require `Mcp-Session-Id` (suitable for stateless `2026-07-28` endpoints).
+    Stateless
+}
+
+/// Validates an optional `Origin` header value against `policy`.
+pub fn origin_allowed(policy: OriginPolicy, origin: Option<str>) -> bool {
+    let .Some(raw) = origin else { return true }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return false }
+    match policy {
+        .AllowAny => true,
+        .AllowLocalhost => is_localhost_origin(trimmed),
+        .AllowList(origins) => {
+            for i in 0..origins.len() {
+                if origins[i] == trimmed { return true }
+            }
+            false
+        }
+    }
+}
+
+priv fn is_localhost_origin(origin: str) -> bool {
+    let rest = if origin.starts_with("http://") {
+        origin[7..origin.len()]
+    } else if origin.starts_with("https://") {
+        origin[8..origin.len()]
+    } else {
+        return false
+    }
+    if rest.starts_with("localhost") {
+        let tail = rest[9..rest.len()]
+        return tail.is_empty() || tail.starts_with(":")
+    }
+    if rest.starts_with("127.0.0.1") {
+        let tail = rest[9..rest.len()]
+        return tail.is_empty() || tail.starts_with(":")
+    }
+    if rest.starts_with("[::1]") {
+        let tail = rest[5..rest.len()]
+        return tail.is_empty() || tail.starts_with(":")
+    }
+    false
+}
+
+/// Reports whether a `Content-Type` header has `mime` as its media type (ignoring parameters).
+pub fn content_type_is(header_value: str, mime: str) -> bool {
+    let semi = std.text.find_byte_in(header_value, 0, header_value.len(), ';')
+    header_value[0..semi].trim().eq_ignore_ascii_case(mime)
+}
+
+/// Reports whether an `Accept` header permits `mime` (including `*/*` or `type/*`).
+pub fn accept_allows(accept: Option<str>, mime: str) -> bool {
+    let .Some(raw) = accept else { return false }
+    let lower = std.text.lower(raw)
+    if lower.contains("*/*") { return true }
+    if lower.contains(mime) { return true }
+    if mime == MIME_JSON && lower.contains("application/*") { return true }
+    if mime == MIME_SSE && lower.contains("text/*") { return true }
+    false
+}
+
+/// Parses all Server-Sent Events from `body` via `http.SseParser`, returning each event.
+pub fn parse_sse_body(body: [u8]) -> Vec<http.SseEvent> fails { Error } {
+    let raw = std.bytes.Bytes.with_capacity(body.len())
+    raw.push_bytes(body)
+    let parser = http.SseParser.new()
+    let events: Vec<http.SseEvent> = []
+    let _ = parser.feed(raw, 0, raw.len(), |ev: http.SseEvent| -> bool {
+        events.push(ev.clone())
+        true
+    }) catch {
+        http.BadReply { at } => fail Error {
+            kind: .InvalidSse,
+            message: "malformed SSE frame at byte $at",
+        },
+    }
+    events
+}
+
+/// Encodes one JSON-RPC payload as a single SSE `message` event with an optional sequence `id`.
+pub fn push_sse_json_event(mut out: std.bytes.Bytes, event_id: str, json_payload: str) {
+    http.sse_event(mut out, "message", event_id, json_payload)
+}
